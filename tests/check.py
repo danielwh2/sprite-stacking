@@ -16,6 +16,7 @@ from views_to_slices import (  # noqa: E402
     thin_runs,
     views_to_slices,
 )
+from articulate import VoxelVolume, export_part, write_rig_manifest  # noqa: E402
 
 RED, DRK, TYR, BARK, LEAF = (210, 40, 50), (40, 50, 70), (30, 30, 34), (110, 70, 40), (60, 150, 70)
 
@@ -136,6 +137,7 @@ assert (detect_emissive(bright_body)[..., 3] == 0).all(), "dominant white body m
 assert (detect_emissive(np.zeros((4, 4, 4, 4), np.uint8))[..., 3] == 0).all()
 
 # 8. Viewer HTML embeds live lighting, Living Diorama Scene, Weather, and Play mode controls.
+import json as _json
 import tempfile
 with tempfile.TemporaryDirectory() as td:
     html_path = Path(td) / "viewer.html"
@@ -160,5 +162,19 @@ for needle in (
     'getCachedPropSprite',
 ):
     assert needle in viewer_html, f"missing {needle} in viewer HTML"
+
+# 9. Articulated multi-part rig export writes trimmed slices, normals, emissive, and valid rig.json.
+with tempfile.TemporaryDirectory() as td:
+    v = VoxelVolume(16, 16, 12)
+    v.box(4, 11, 4, 11, 2, 9, (200, 120, 60))
+    v.set(7, 11, 6, (255, 240, 200), emissive=True)
+    v.shade_surface()
+    m = export_part(v, Path(td), "door", pivot=(4.0, 11.0, 2.0), axis="z")
+    rig_p = write_rig_manifest(Path(td), [m], (16, 16, 12))
+    rig = _json.loads(rig_p.read_text())
+    assert rig["parts"][0]["w"] == 8 and rig["parts"][0]["h"] == 8
+    assert (Path(td) / "door_slices.png").exists()
+    assert (Path(td) / "door_normals.png").exists()
+    assert (Path(td) / "door_emissive.png").exists()
 
 print("ok")

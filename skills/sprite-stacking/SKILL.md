@@ -29,6 +29,7 @@ Pick a tier:
 - **Chunky retro:** 15-20 slices, about 25×48 px. Bold silhouettes, 3-4 px stripes, shown at 8-10x.
 - **Detailed hi-bit:** 26-44 slices, 36×72 to 46×107 px. Holds vents, logos, spoked rims, glass reflections, raised spoilers.
 - **Showcase / 1080p video:** 36-56 slices, 30×30 to 148×148 px, shown at 4-6x integer scale. Avoids chunky silhouette stepping and rotational wobble when tiny sprites are blown up to 7-9x on HD video. Architectural micro-details that read cleanly across 360° (shutters, flower boxes, balcony railings, roof moss, lily pads, lantern posts, cliff tendrils, waterfalls) elevate dioramas without breaking palette discipline.
+- **Hero articulated:** 40-64 slices, 56×96 to 144×262 px, split into moving sub-stacks (`chassis`, `engine`, `interior`, `body`, `door_l/r`, `hood`, `wheels`, hardware buttons, wrapping foliage) with `scripts/articulate.py` + `rig.json` hinges so doors open, hoods lift, buttons depress, interiors show, and wheels spin cleanly.
 
 Choose density from the **closest shot**, not the output file's dimensions. A 50 px hull enlarged to 450 px still has 50 px of design. If a feature cannot be drawn as a connected shape (e.g. a canopy with a frame), redraw the source with room for it or choose a closer composition; don't sharpen or blur an enlargement. Show scale through features of known size: windows → hatch → module → array.
 
@@ -90,10 +91,14 @@ python3 scripts/views_to_slices.py views.png slices.png \
 | `--colours` | `24` | 32-48 for detailed liveries, `0` to keep every colour |
 | `--bg-tol` | `28` | Raise a little if JPEG noise leaves a fringe |
 | `--dark-thresh` | `70` | `0` to keep outlines on very dark silhouettes |
-| `--normals` | *(none)* | Save a matching 3D normal-map slice strip PNG |
-| `--emissive` | *(none)* | Save an auto-detected emissive mask strip PNG |
+| `--normals PATH` | *(none)* | Save a matching smoothed 3D normal-map slice strip PNG for real-time directional lighting & specular glints |
+| `--emissive PATH` | *(none)* | Save an auto-detected luminous accent mask strip PNG (headlights, taillights, screens, lamps) |
+
+For **articulated multi-part subjects** (opening doors, lifting hoods, rotating turrets, spinning wheels, tactile buttons), build each moving sub-assembly with `scripts/articulate.py` (`export_part` + `write_rig_manifest`) and render every part into one shared depth-buffered 1x art-pixel pass using exact local hinge pivots `(px, py, pz)` before tracing the single outer 1px outline. Never interleave separate 2D draws of overlapping hinged parts without a depth buffer.
 
 Open `check.png` and look at it right after carving: all four extracted views, four turntable angles and the exploded view. Do this before writing any integration code. `viewer.html` opens in a browser with Turntable, **Scene** (Living Diorama: Neon Street / Meadow Island with procedural stacked props + multi-PNG prop drops), Slice scan, Exploded, and **Play** modes (Drive through infinite Street/Meadow/Grid worlds, Wind, Shatter), live Time of Day (Day → Sunset → Night with auto-emissive glow and projected 3D shadows), **Weather** (Rain with wavy wet reflections & ripples, Snow with `normZ` snow-cap accumulation), and 16-direction PNG export.
+
+Because `viewer.html` is a single self-contained file with all slices inlined, if the user asks for a shareable link, confirm the file first (never upload unprompted) and publish it to any static host they prefer (GitHub Pages, Cloudflare Pages, Netlify Drop, or `deed.page`).
 
 ## 3. Render: the loop and its numbers
 
@@ -174,3 +179,4 @@ When a stack comes out wrong, fix it, then fix the cause where it can't recur: c
 | 2026-11-21 | Equal-radius spheres (`R_z = R_xy`) stretch vertically into eggs under pitch `squash` and slice `spacing` | Compensate sphere slice half-height with Cauchy-Schwarz projection `R_z = R_xy · √(1 − squash²) / spacing` | Rule |
 | 2026-11-21 | Baking directional sun shading into rotating planet or moon strips makes the day/night shadow spin with the surface | Store pure albedo in spherical strips and evaluate world-space directional terminator shading per slice at render time | Rule |
 | 2026-11-21 | Drawing planetary rings in a single pass causes rings to float completely in front of or behind a stacked planet | Split planar ring particles into back (`y_local < 0`) before the stack and front (`y_local >= 0`) after, and eclipse particles in the cylindrical shadow cone | Rule |
+| 2026-11-25 | Rotating a child stack over a parent (turret over hull, rotor over mast) clips into the hull or exposes an overhanging collar ring | Sort articulated parts using shared parent ground Y and full height `zBase + z` (never omit `zBase` or let `dy` override `z`), and keep parent collars smaller than the child's rotated footprint | Rule + `~/.film` `lintFilmSource` |
