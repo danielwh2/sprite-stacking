@@ -99,6 +99,7 @@
   <div class="actions">
     <button id="playBtn" title="Space">Pause</button>
     <button id="exportBtn" title="Export 16-angle sprite sheet PNG">Export 16-dir</button>
+    <button id="recordBtn" title="Record a seamless 360° turntable WebM video">Record 360°</button>
     <label class="btn" for="fileInput">Load PNG</label>
     <input id="fileInput" type="file" accept="image/png,image/webp" multiple />
     <input id="propInput" type="file" accept="image/png,image/webp" multiple style="display:none" />
@@ -348,6 +349,7 @@ const els = {
   outline: document.getElementById("outlineChk"),
   play: document.getElementById("playBtn"),
   exportBtn: document.getElementById("exportBtn"),
+  recordBtn: document.getElementById("recordBtn"),
 };
 
 function clampByte(v) { return v < 0 ? 0 : (v > 255 ? 255 : v | 0); }
@@ -2482,6 +2484,95 @@ els.exportBtn.addEventListener("click", () => {
   a.download = `${titleText.textContent.toLowerCase().replace(/\s+/g, "-")}-16dir.png`;
   a.href = out.toDataURL("image/png");
   a.click();
+});
+
+// One-click seamless 360° WebM turntable recording
+let activeRec = null;
+function stopRecording(cancel = false) {
+  if (!activeRec) return;
+  const r = activeRec;
+  activeRec = null;
+  r.cancelled = cancel;
+  if (r.recorder.state !== "inactive") r.recorder.stop();
+  state.playing = r.wasPlaying;
+  els.play.textContent = state.playing ? "Pause" : "Play";
+  els.recordBtn.textContent = "Record 360°";
+  els.recordBtn.setAttribute("aria-pressed", "false");
+}
+
+els.recordBtn.addEventListener("click", () => {
+  if (activeRec) { stopRecording(true); return; }
+  if (!state.vol) return;
+  const mime = [
+    "video/webm;codecs=vp9",
+    "video/webm;codecs=vp8",
+    "video/webm",
+    "video/mp4",
+  ].find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  if (!mime || !HTMLCanvasElement.prototype.captureStream) {
+    alert("Video recording is not supported in this browser.");
+    return;
+  }
+  const durationMs = 5000;
+  const pad = 24;
+  const rw = ((canvas.width + pad * 2 + 1) & ~1) || 320;
+  const rh = ((canvas.height + pad * 2 + 1) & ~1) || 320;
+  const recCv = document.createElement("canvas");
+  recCv.width = rw;
+  recCv.height = rh;
+  const recCtx = recCv.getContext("2d");
+  recCtx.imageSmoothingEnabled = false;
+
+  const chunks = [];
+  const stream = recCv.captureStream(60);
+  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+  const recState = {
+    recorder,
+    cancelled: false,
+    wasPlaying: state.playing,
+    startAngle: state.angle,
+    startTime: performance.now(),
+  };
+  activeRec = recState;
+  state.playing = false;
+  els.play.textContent = "Play";
+  els.recordBtn.setAttribute("aria-pressed", "true");
+
+  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+  recorder.onstop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    if (recState.cancelled || !chunks.length) return;
+    const ext = mime.includes("mp4") ? "mp4" : "webm";
+    const blob = new Blob(chunks, { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.download = `${titleText.textContent.toLowerCase().replace(/\s+/g, "-")}-360.${ext}`;
+    a.href = url;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+  recorder.start();
+
+  function stepRec(now) {
+    if (activeRec !== recState) return;
+    const prog = Math.min(1, (now - recState.startTime) / durationMs);
+    state.angle = (recState.startAngle + prog * 360) % 360;
+    els.angle.value = String(Math.round(state.angle));
+    els.angleOut.textContent = `${Math.round(state.angle)}°`;
+    drawFrame();
+    const env = getLightingEnv(state.timeOfDay, state.sunAngle);
+    recCtx.fillStyle = env.bgHex;
+    recCtx.fillRect(0, 0, rw, rh);
+    recCtx.imageSmoothingEnabled = false;
+    recCtx.drawImage(canvas, Math.round((rw - canvas.width) * 0.5), Math.round((rh - canvas.height) * 0.5));
+    els.recordBtn.textContent = `Rec ${Math.round(prog * 100)}%`;
+    if (prog >= 1) {
+      stopRecording(false);
+    } else {
+      requestAnimationFrame(stepRec);
+    }
+  }
+  requestAnimationFrame(stepRec);
 });
 
 // File load / drag-drop (supports multi-PNG diorama drops and + Add Prop)
