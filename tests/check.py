@@ -8,7 +8,9 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "sprite-stacking" / "scripts"))
 from views_to_slices import (  # noqa: E402
+    bevel_occ,
     build_html_viewer,
+    build_preview,
     compute_normals,
     detect_emissive,
     find_views,
@@ -231,5 +233,26 @@ with tempfile.TemporaryDirectory() as td:
         'id="stageBtn"',
     ):
         assert needle in rig_html, f"missing {needle} in 3D rig viewer HTML"
+
+# 11. --bevel trims 3-axis outer corners while preserving flat faces and 1px thin posts/antennas.
+occ_test = np.zeros((10, 10, 10), dtype=bool)
+occ_test[1:7, 2:8, 2:8] = True  # solid 6x6x6 cube
+occ_test[7:10, 5, 5] = True     # 1px thin antenna on top
+bev = bevel_occ(occ_test, passes=1)
+assert not bev[1, 2, 2], "bevel_occ failed to trim outer 3-axis cube corner"
+assert bev[1, 4, 4], "bevel_occ eroded flat bottom face"
+assert bev[9, 5, 5], "bevel_occ eroded 1px thin antenna tip"
+vol_raw, _ = views_to_slices(sheet(car), slices=20, bevel=0)
+vol_bev, views_bev = views_to_slices(sheet(car), slices=20, bevel=1)
+assert (vol_bev[..., 3] > 0).sum() < (vol_raw[..., 3] > 0).sum(), "bevel=1 did not chamfer carved hull"
+
+# 12. Upgraded --preview check.png renders 4 views + 1:1 light/dark delivery tiles + 8-angle seam sweep.
+with tempfile.TemporaryDirectory() as td:
+    prev_p = Path(td) / "check.png"
+    build_preview(vol_bev, views_bev, prev_p)
+    prev_arr = np.array(Image.open(prev_p).convert("RGB"))
+    assert prev_arr.shape[0] >= 240 and prev_arr.shape[1] >= 400, f"unexpected preview size {prev_arr.shape}"
+    dark_swatch = (prev_arr[..., 0] < 24) & (prev_arr[..., 1] < 24) & (prev_arr[..., 2] < 30)
+    assert dark_swatch.sum() > 2000, "missing 1:1 dark delivery-size swatch in check.png"
 
 print("ok")

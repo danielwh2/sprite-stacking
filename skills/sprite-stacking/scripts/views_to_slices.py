@@ -241,6 +241,23 @@ def _edge_row(view: np.ndarray, row: int, length: int) -> np.ndarray | None:
     return view[row, idx, :3]
 
 
+def bevel_occ(occ: np.ndarray, passes: int = 1) -> np.ndarray:
+    """Chamfer harsh 3-axis outer box corners while preserving flat faces and thin 1-2px features."""
+    out = occ.copy()
+    for _ in range(max(0, int(passes))):
+        p = np.pad(out, 1, mode="constant", constant_values=False)
+        xm, xp = p[1:-1, 1:-1, :-2], p[1:-1, 1:-1, 2:]
+        ym, yp = p[1:-1, :-2, 1:-1], p[1:-1, 2:, 1:-1]
+        zm, zp = p[:-2, 1:-1, 1:-1], p[2:, 1:-1, 1:-1]
+        miss_x = ~xm | ~xp
+        miss_y = ~ym | ~yp
+        miss_z = ~zm | ~zp
+        n6 = xm.astype(np.uint8) + xp + ym + yp + zm + zp
+        # Solid 3-axis box corner has 3 occupied 6-neighbors; thin posts (1) and fins (2) stay intact.
+        out &= ~(out & miss_x & miss_y & miss_z & (n6 >= 3))
+    return out
+
+
 def carve(
     top: np.ndarray,
     side: np.ndarray,
@@ -248,6 +265,7 @@ def carve(
     back: np.ndarray,
     shade: float = 0.0,
     round_: bool = False,
+    bevel: int = 0,
 ) -> np.ndarray:
     """Visual-hull carve into slices [z, y, x, rgba], z=0 on the ground."""
     L, W = top.shape[:2]
@@ -270,6 +288,9 @@ def carve(
                 yy_grid, xx_grid = np.mgrid[0:L, 0:W]
             ry, rx = (ys[-1] - ys[0]) / 2 + 0.5, (xs[-1] - xs[0]) / 2 + 0.5
             occ[z] &= ((yy_grid - (ys[0] + ys[-1]) / 2) / ry) ** 2 + ((xx_grid - (xs[0] + xs[-1]) / 2) / rx) ** 2 < 1
+
+    if bevel > 0:
+        occ = bevel_occ(occ, passes=bevel)
 
     vol = np.zeros((H, L, W, 4), dtype=np.uint8)
     covered = np.zeros((L, W), dtype=bool)
@@ -352,6 +373,7 @@ def views_to_slices(
     dark_thresh: int = 70,
     bg_tol: int = 28,
     round_: bool = False,
+    bevel: int = 0,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     clean = remove_background(sheet, tol=bg_tol)
     raw_views = find_views(clean, order=order)
@@ -398,7 +420,7 @@ def views_to_slices(
     if top_nose == "up":
         top = top[::-1]
 
-    vol = carve(top, side_aligned, front, back_aligned, shade=shade, round_=round_)
+    vol = carve(top, side_aligned, front, back_aligned, shade=shade, round_=round_, bevel=bevel)
     display_views = [
         top,
         side_aligned[:, ::-1] if side_nose == "left" else side_aligned,
@@ -439,8 +461,8 @@ def render_stack_image(
         foot_img[footprint] = (0, 0, 0, 255)
         dy_s = (yy - (base_y + 3)) / squash
         dx_s = (xx - (cx + 2))
-        sx = np.floor(dx_s * ca + dy_s * sa + w / 2.0).astype(np.int32)
-        sy = np.floor(-dx_s * sa + dy_s * ca + h / 2.0).astype(np.int32)
+        sx = np.rint(dx_s * ca + dy_s * sa + (w - 1) * 0.5).astype(np.int32)
+        sy = np.rint(-dx_s * sa + dy_s * ca + (h - 1) * 0.5).astype(np.int32)
         valid = (sx >= 0) & (sx < w) & (sy >= 0) & (sy < h)
         vy, vx = np.nonzero(valid)
         hit = foot_img[sy[vy, vx], sx[vy, vx], 3] > 0
@@ -450,8 +472,8 @@ def render_stack_image(
     for z in range(n):
         lift_y = round(z * spacing)
         dy = (yy - (base_y - lift_y)) / squash
-        sx = np.floor(dx * ca + dy * sa + w / 2.0).astype(np.int32)
-        sy = np.floor(-dx * sa + dy * ca + h / 2.0).astype(np.int32)
+        sx = np.rint(dx * ca + dy * sa + (w - 1) * 0.5).astype(np.int32)
+        sy = np.rint(-dx * sa + dy * ca + (h - 1) * 0.5).astype(np.int32)
         valid = (sx >= 0) & (sx < w) & (sy >= 0) & (sy < h)
         vy, vx = np.nonzero(valid)
         px = vol[z, sy[vy, vx], sx[vy, vx]]
@@ -506,42 +528,80 @@ def thin_runs(vol: np.ndarray, min_run: int = 3) -> list[tuple[int, int]]:
 
 
 def build_preview(vol: np.ndarray, views: list[np.ndarray], out_path: Path) -> None:
-    """Save a crisp visual check sheet: 4 views + 4 turntable angles + exploded stack."""
-    renders = [
-        ("35 deg", render_stack_image(vol, 35, squash=0.75, spacing=1.0)),
-        ("135 deg", render_stack_image(vol, 135, squash=0.75, spacing=1.0)),
-        ("225 deg", render_stack_image(vol, 225, squash=0.75, spacing=1.0)),
-        ("315 deg", render_stack_image(vol, 315, squash=0.75, spacing=1.0)),
-        ("exploded", render_stack_image(vol, 35, squash=0.75, spacing=2.4)),
-    ]
-    scale = max(2, min(6, round(180 / max(renders[0][1].width, 1))))
-    pad = 16
-    cell_w = max(im.width * scale for _, im in renders) + pad
-    cell_h = max(im.height * scale for _, im in renders) + pad + 20
+    """Save a crisp visual check sheet: 4 views + 1:1 light/dark delivery tiles + exploded + 8-angle 360° sweep."""
+    sweep_angles = [0, 45, 90, 135, 180, 225, 270, 315]
+    sweep = [(f"{a} deg", render_stack_image(vol, a, squash=0.75, spacing=1.0)) for a in sweep_angles]
+    exploded_im = render_stack_image(vol, 35, squash=0.75, spacing=2.4)
+    native_light = render_stack_image(vol, 35, squash=0.75, spacing=1.0, shadow=True)
+    native_dark = render_stack_image(vol, 35, squash=0.75, spacing=1.0, shadow=False)
 
-    top_row_h = max(v.shape[0] for v in views) * scale + 36
-    total_w = max(cell_w * len(renders) + pad, sum(v.shape[1] * scale + pad * 2 for v in views))
-    total_h = top_row_h + cell_h + pad * 2
+    scale = max(2, min(5, round(160 / max(sweep[0][1].width, 1))))
+    pad = 16
+    cell_w = max(im.width * scale for _, im in sweep) + pad
+    cell_h = max(im.height * scale for _, im in sweep) + pad + 20
+
+    # Top row: 4 extracted views + 1:1 delivery-size swatches (light & dark) + exploded stack
+    exp_scale = max(1, min(scale, round(max(cell_h - 24, 120) / max(exploded_im.height, 1))))
+    exp_up = exploded_im.resize((exploded_im.width * exp_scale, exploded_im.height * exp_scale), Image.NEAREST)
+    swatch_w = max(native_light.width + 20, 76)
+    swatch_h = max(native_light.height + 16, 60)
+    delivery_w = swatch_w * 2 + pad
+    delivery_h = swatch_h + 24
+
+    views_w = sum(v.shape[1] * scale + pad * 2 for v in views)
+    top_row_w = views_w + pad + delivery_w + pad * 2 + exp_up.width + pad
+    top_row_h = max(
+        max(v.shape[0] for v in views) * scale + 34,
+        delivery_h + 18,
+        exp_up.height + 34,
+    )
+
+    grid_w = cell_w * 4 + pad
+    total_w = max(grid_w + pad, top_row_w + pad)
+    total_h = pad + top_row_h + pad + cell_h * 2 + pad
 
     bg = Image.new("RGBA", (total_w, total_h), (242, 245, 249, 255))
     draw = ImageDraw.Draw(bg)
+    label_col = (70, 80, 95, 255)
 
     # Row 1: extracted views
     x = pad
     for label, v in zip(("TOP", "SIDE", "FRONT", "BACK"), views):
         im = Image.fromarray(v).resize((v.shape[1] * scale, v.shape[0] * scale), Image.NEAREST)
         bg.paste(im, (x, pad + 18), im)
-        draw.text((x, pad), f"{label} ({v.shape[1]}x{v.shape[0]})", fill=(70, 80, 95, 255))
+        draw.text((x, pad), f"{label} ({v.shape[1]}x{v.shape[0]})", fill=label_col)
         x += im.width + pad * 2
 
-    # Row 2: rendered stack angles + exploded
-    y0 = top_row_h + pad
-    for i, (label, im) in enumerate(renders):
+    # Row 1b: 1:1 delivery-size readability tiles (light & dark)
+    draw.line([(x - pad, pad), (x - pad, pad + top_row_h - 8)], fill=(212, 218, 228, 255), width=1)
+    draw.text((x, pad), f"1:1 DELIVERY ({native_light.width}x{native_light.height})", fill=label_col)
+    sy0 = pad + 20
+    # Light swatch
+    draw.rectangle([x, sy0, x + swatch_w - 1, sy0 + swatch_h - 1], fill=(248, 247, 243, 255), outline=(212, 218, 228, 255))
+    bg.paste(native_light, (x + (swatch_w - native_light.width) // 2, sy0 + (swatch_h - native_light.height) // 2), native_light)
+    # Dark swatch
+    dx0 = x + swatch_w + pad
+    draw.rectangle([dx0, sy0, dx0 + swatch_w - 1, sy0 + swatch_h - 1], fill=(14, 15, 22, 255), outline=(44, 48, 62, 255))
+    bg.paste(native_dark, (dx0 + (swatch_w - native_dark.width) // 2, sy0 + (swatch_h - native_dark.height) // 2), native_dark)
+    x = dx0 + swatch_w + pad * 2
+
+    # Row 1c: exploded stack
+    draw.text((x, pad), f"EXPLODED ({vol.shape[0]} slices)", fill=label_col)
+    bg.paste(exp_up, (x, pad + 18), exp_up)
+
+    # Rows 2 & 3: full 8-angle 360° seam sweep
+    sweep_y0 = pad + top_row_h + pad
+    draw.line([(pad, sweep_y0 - pad // 2), (total_w - pad, sweep_y0 - pad // 2)], fill=(212, 218, 228, 255), width=1)
+    for i, (label, im) in enumerate(sweep):
+        row = i // 4
+        col = i % 4
         up = im.resize((im.width * scale, im.height * scale), Image.NEAREST)
-        cx = pad + i * cell_w + (cell_w - up.width) // 2
+        x0 = pad + col * cell_w
+        y0 = sweep_y0 + row * cell_h
+        cx = x0 + (cell_w - up.width) // 2
         cy = y0 + 18 + (cell_h - 20 - up.height) // 2
         bg.paste(up, (cx, cy), up)
-        draw.text((pad + i * cell_w + 4, y0), label, fill=(70, 80, 95, 255))
+        draw.text((x0 + 4, y0), label, fill=label_col)
 
     bg.convert("RGB").save(out_path)
 
@@ -676,6 +736,7 @@ def main() -> None:
     p.add_argument("--colours", type=int, default=24, help="Shared palette size (0 = keep original colors)")
     p.add_argument("--shade", type=float, default=0.2, help="Darken side faces near ground (0 = flat, 0.2-0.25 = subtle depth)")
     p.add_argument("--round", action="store_true", help="Lathe each slice to an ellipse: towers, balloons, pots, bottles")
+    p.add_argument("--bevel", type=int, default=0, help="Chamfer harsh 3-axis outer box corners (0 = off, 1-2 = smooth bevel)")
     p.add_argument("--dark-thresh", type=int, default=70, help="Luminance cutoff for stripping 1px dark view outlines (0 = disable)")
     p.add_argument("--bg-tol", type=int, default=28, help="Color tolerance for flood-fill background removal on opaque sheets")
     p.add_argument("--preview", type=Path, default=None, help="Save a visual verification contact sheet PNG")
@@ -696,6 +757,7 @@ def main() -> None:
         dark_thresh=a.dark_thresh,
         bg_tol=a.bg_tol,
         round_=a.round,
+        bevel=a.bevel,
     )
 
     a.out.parent.mkdir(parents=True, exist_ok=True)
