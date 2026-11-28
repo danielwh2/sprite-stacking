@@ -84,3 +84,30 @@ const R_z = (R_xy * Math.sqrt(1 - squash * squash)) / spacing;
 ```
 
 For rotating planets or moons, keep the strip in pure albedo (cloud bands, storms, craters) and evaluate `dot(normal, sunDir)` in world space when blitting each slice so the surface rotates smoothly through a fixed day/night terminator. For planetary rings, draw back-half particles (`y_local < 0`) before the planet stack, front-half particles (`y_local >= 0`) after, and darken particles inside the cylindrical shadow cone cast away from `sunDir`.
+
+## Inverse-mapped crisp screens & surface decals (shared `zBuf`)
+
+Forward-splatting thin 1px pixel typography, CRT/LCD displays, watch dials, or floating cards as voxels breaks letters and leaves pinholes at diagonal 3D tilts. Instead, project the 3D plane's origin `O` and tangent vectors `U`, `V` into screen space and solve the exact 2×2 inverse affine transform per screen pixel inside the same `zBuf` as the voxel chassis:
+
+```ts
+// Given screen-projected plane origin (sx0, sy0, sz0) and basis vectors (ux, uy, uz), (vx, vy, vz):
+const det = ux * vy - uy * vx;
+if (Math.abs(det) > 1e-4) {
+  const invDet = 1 / det;
+  for (let sy = minY; sy <= maxY; sy++) {
+    const dy = sy - sy0, row = sy * aw;
+    for (let sx = minX; sx <= maxX; sx++) {
+      const dx = sx - sx0;
+      const u = (dx * vy - dy * vx) * invDet;
+      const v = (ux * dy - uy * dx) * invDet;
+      if (u < 0 || u >= tw || v < 0 || v >= th) continue;
+      const col = texBuf[(v | 0) * tw + (u | 0)];
+      if (col === 0) continue; // transparent
+      const depth = sz0 + u * uz + v * vz;
+      if (depth > zBuf[row + sx]) { zBuf[row + sx] = depth; buf32[row + sx] = col; idBuf[row + sx] = partId; }
+    }
+  }
+}
+```
+
+Because it shares `zBuf` and `idBuf`, overhanging bezels, hinged lids, or creeping foliage naturally occlude the screen with zero cracks, and stacking 2–3 offset passes along the plane normal gives floating cards (Polaroids, UI bubbles, badges) crisp physical slab thickness. Use `articulate.export_decal()` + `write_rig_manifest(..., decals=[...])` to embed static decals directly into `rig_viewer.html`.

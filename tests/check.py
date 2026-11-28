@@ -23,6 +23,7 @@ from articulate import (  # noqa: E402
     MAT_SATIN,
     VoxelVolume,
     build_rig_viewer,
+    export_decal,
     export_part,
     write_rig_manifest,
 )
@@ -194,16 +195,23 @@ with tempfile.TemporaryDirectory() as td:
     assert vb.occ[4, 4, 2], "bevel_edges eroded a flat face voxel"
     v.shade_surface()
     m = export_part(v, Path(td), "shell", pivot=(9.5, 9.5, 1.0), axis="z")
-    rig_p = write_rig_manifest(Path(td), [m], (20, 20, 14))
+    decal_img = np.zeros((10, 10, 4), np.uint8)
+    decal_img[2:8, 2:8] = (240, 232, 210, 255)
+    d_meta = export_decal(
+        decal_img, Path(td), "screen", origin=(5.0, 5.0, 10.6), u_axis=(1.0, 0.0, 0.0), v_axis=(0.0, 1.0, 0.0),
+        emissive=True, thickness=2, part="shell",
+    )
+    rig_p = write_rig_manifest(Path(td), [m], (20, 20, 14), decals=[d_meta])
     rig = _json.loads(rig_p.read_text())
     assert rig["parts"][0]["materials"] == "shell_materials.png"
-    for fn in ("shell_slices.png", "shell_normals.png", "shell_emissive.png", "shell_materials.png"):
+    assert rig["decals"][0]["image"] == "screen_decal.png" and rig["decals"][0]["emissive"] is True
+    for fn in ("shell_slices.png", "shell_normals.png", "shell_emissive.png", "shell_materials.png", "screen_decal.png"):
         assert (Path(td) / fn).exists(), f"missing {fn}"
     # Verify default matte-only volume omits materials.png cleanly
     m_plain = export_part(vb, Path(td), "plain")
     assert "materials" not in m_plain and not (Path(td) / "plain_materials.png").exists()
 
-    # 10. Standalone 3D articulated rig viewer embeds slices/normals/emissive/materials and rig controls.
+    # 10. Standalone 3D articulated rig viewer embeds slices/normals/emissive/materials/decals and rig controls.
     rig_html_path = Path(td) / "rig_viewer.html"
     build_rig_viewer(rig_p, rig_html_path, title="Test Rig")
     rig_html = rig_html_path.read_text(encoding="utf-8")
@@ -213,6 +221,10 @@ with tempfile.TemporaryDirectory() as td:
         '"normalsUri": "data:image/png;base64,',
         '"emissiveUri": "data:image/png;base64,',
         '"materialsUri": "data:image/png;base64,',
+        '"imageUri": "data:image/png;base64,',
+        'drawProjectedDecal',
+        'buildDemoRig',
+        'id="rigDirInput"',
         'id="partsList"',
         'id="explodeRange"',
         'id="animBtn"',

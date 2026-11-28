@@ -564,13 +564,68 @@ def export_part(
     return meta
 
 
-def write_rig_manifest(out_dir: Path, parts_meta: list[dict], bounds: tuple[int, int, int]) -> Path:
-    manifest = {
+def export_decal(
+    image: np.ndarray | Image.Image | Path | str,
+    out_dir: Path,
+    name: str,
+    *,
+    origin: tuple[float, float, float],
+    u_axis: tuple[float, float, float] = (1.0, 0.0, 0.0),
+    v_axis: tuple[float, float, float] = (0.0, 1.0, 0.0),
+    emissive: bool = False,
+    thickness: int = 0,
+    edge_color: tuple[int, int, int] = (140, 140, 148),
+    part: str | None = None,
+) -> dict:
+    """Save a crisp 2D pixel-art decal/screen PNG and return its 3D plane placement for `rig.json`.
+
+    The decal renders via exact inverse-affine projection into the shared 3D depth buffer so fine
+    text, screens, watch dials, and logos stay pixel-sharp at every 3D tilt angle with zero holes.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if isinstance(image, (str, Path)):
+        im = Image.open(image).convert("RGBA")
+    elif isinstance(image, Image.Image):
+        im = image.convert("RGBA")
+    else:
+        arr = np.asarray(image, dtype=np.uint8)
+        if arr.ndim == 3 and arr.shape[2] == 3:
+            alpha = np.full((*arr.shape[:2], 1), 255, dtype=np.uint8)
+            arr = np.concatenate([arr, alpha], axis=2)
+        im = Image.fromarray(arr).convert("RGBA")
+
+    decal_path = out_dir / f"{name}_decal.png"
+    im.save(decal_path)
+    return {
+        "name": name,
+        "w": int(im.width),
+        "h": int(im.height),
+        "origin": [float(c) for c in origin],
+        "uAxis": [float(c) for c in u_axis],
+        "vAxis": [float(c) for c in v_axis],
+        "emissive": bool(emissive),
+        "thickness": int(max(0, thickness)),
+        "edgeColor": [int(c) for c in edge_color],
+        "part": part,
+        "image": decal_path.name,
+    }
+
+
+def write_rig_manifest(
+    out_dir: Path,
+    parts_meta: list[dict],
+    bounds: tuple[int, int, int],
+    decals: list[dict] | None = None,
+) -> Path:
+    manifest: dict = {
         "version": 1,
         "bounds": {"w": int(bounds[0]), "l": int(bounds[1]), "h": int(bounds[2])},
         "center": [(bounds[0] - 1) * 0.5, (bounds[1] - 1) * 0.5, 0.0],
         "parts": parts_meta,
     }
+    if decals:
+        manifest["decals"] = decals
     out = Path(out_dir) / "rig.json"
     out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return out
@@ -581,7 +636,7 @@ def _file_data_uri(path: Path) -> str:
 
 
 def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -> Path:
-    """Embed a multi-part `rig.json` and all part strips into a self-contained 3D HTML rig viewer."""
+    """Embed a multi-part `rig.json` (plus optional crisp 3D decals) into a self-contained HTML viewer."""
     rig_path = Path(rig_path)
     out_path = Path(out_path)
     rig_dir = rig_path.parent
@@ -610,11 +665,22 @@ def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -
             ep["materialsUri"] = _file_data_uri(rig_dir / p["materials"])
         embedded_parts.append(ep)
 
+    embedded_decals = []
+    for d in rig.get("decals", []):
+        img_p = rig_dir / d["image"]
+        if not img_p.exists():
+            continue
+        embedded_decals.append({
+            **{k: v for k, v in d.items() if k != "image"},
+            "imageUri": _file_data_uri(img_p),
+        })
+
     payload = {
         "title": title or rig_dir.parent.name or rig_dir.name,
         "bounds": rig["bounds"],
         "center": rig["center"],
         "parts": embedded_parts,
+        "decals": embedded_decals,
     }
     marker = "/*__EMBEDDED_RIG__*/null"
     if marker not in html:
