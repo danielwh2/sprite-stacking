@@ -2638,6 +2638,94 @@ window.addEventListener("drop", async (e) => {
   }
 });
 
+function buildDemoStripCanvas() {
+  // Synthesize a crisp 18-slice retro sports coupe (24x44, nose at +y, emissive lights)
+  const w = 24, h = 44, slices = 18;
+  const cv = document.createElement("canvas");
+  cv.width = w * slices;
+  cv.height = h;
+  const g = cv.getContext("2d");
+  const fill = (z, x, y, rw, rh, col) => {
+    g.fillStyle = col;
+    g.fillRect(z * w + x, y, rw, rh);
+  };
+
+  for (let z = 0; z < slices; z++) {
+    // Ground wheels & axles (z = 0..5)
+    if (z <= 5) {
+      const tw = z === 0 || z === 5 ? 2 : 3;
+      const ox = z === 0 || z === 5 ? 1 : 0;
+      const ty0 = z === 0 || z === 5 ? 7 : 6;
+      const th = z === 0 || z === 5 ? 7 : 9;
+      const fy0 = z === 0 || z === 5 ? 30 : 29;
+      fill(z, ox, ty0, tw, th, "#1c1f28");
+      fill(z, w - ox - tw, ty0, tw, th, "#1c1f28");
+      fill(z, ox, fy0, tw, th, "#1c1f28");
+      fill(z, w - ox - tw, fy0, tw, th, "#1c1f28");
+      if (z >= 2 && z <= 3) {
+        fill(z, 0, 9, 1, 3, "#aeb6c4");
+        fill(z, w - 1, 9, 1, 3, "#aeb6c4");
+        fill(z, 0, 32, 1, 3, "#aeb6c4");
+        fill(z, w - 1, 32, 1, 3, "#aeb6c4");
+      }
+    }
+    // Lower chassis & bumpers (z = 2..9)
+    if (z >= 2 && z <= 9) {
+      const yTop = z <= 3 ? 3 : z <= 7 ? 2 : 3;
+      const yBot = z <= 3 ? 41 : z <= 7 ? 42 : 40;
+      const bodyCol = z <= 3 ? "#8e1c28" : z <= 6 ? "#c62836" : "#de3542";
+      fill(z, 2, yTop, w - 4, yBot - yTop, bodyCol);
+      fill(z, 3, yTop - 1, w - 6, yBot - yTop + 2, bodyCol);
+      // Center cream racing stripe along hood & deck
+      fill(z, 10, yTop, 4, yBot - yTop, z <= 4 ? "#d4cfc2" : "#f4f0e4");
+      // Front bumper trim & bright warm headlights (nose at +y)
+      if (z >= 4 && z <= 6) {
+        fill(z, 4, yBot - 1, 4, 2, "#fff3a6");
+        fill(z, w - 8, yBot - 1, 4, 2, "#fff3a6");
+        fill(z, 9, yBot, 6, 1, "#2a2f3d");
+      }
+      // Rear glowing taillights (-y)
+      if (z >= 5 && z <= 7) {
+        fill(z, 4, yTop - 1, 4, 2, "#ff3b4e");
+        fill(z, w - 8, yTop - 1, 4, 2, "#ff3b4e");
+      }
+    }
+    // Sloped cabin & dark tinted wrap-around glass (z = 10..15)
+    if (z >= 10 && z <= 15) {
+      const t = (z - 10) / 5;
+      const insetX = Math.round(3 + t * 2);
+      const y0 = Math.round(9 + t * 3);
+      const y1 = Math.round(31 - t * 4);
+      fill(z, insetX, y0, w - insetX * 2, y1 - y0, "#1d2738");
+      if (z <= 13) {
+        // Specular windshield & side glass glint
+        fill(z, insetX + 1, y1 - 2, w - insetX * 2 - 2, 1, "#5c86b8");
+        fill(z, insetX, y0 + 2, 1, Math.max(2, y1 - y0 - 5), "#456894");
+        fill(z, w - insetX - 1, y0 + 2, 1, Math.max(2, y1 - y0 - 5), "#456894");
+      }
+      // Roof cap on top slices
+      if (z >= 14) {
+        fill(z, insetX + 1, y0 + 1, w - insetX * 2 - 2, Math.max(2, y1 - y0 - 2), "#e63e4a");
+        fill(z, 10, y0 + 1, 4, Math.max(2, y1 - y0 - 2), "#f4f0e4");
+      }
+    }
+    // Raised rear wing / spoiler (z = 10..13)
+    if (z >= 10 && z <= 11) {
+      fill(z, 5, 4, 2, 2, "#242834");
+      fill(z, w - 7, 4, 2, 2, "#242834");
+    }
+    if (z >= 12 && z <= 13) {
+      fill(z, 3, 3, w - 6, 3, z === 13 ? "#e63e4a" : "#b82432");
+    }
+    // Roof scoop accent (z = 16..17)
+    if (z >= 16) {
+      fill(z, 9, 15, 6, 6, z === 16 ? "#c62836" : "#de3542");
+      fill(z, 10, 15, 4, 6, "#f4f0e4");
+    }
+  }
+  return { canvas: cv, slices };
+}
+
 async function init() {
   updateStageTheme();
   if (EMBEDDED) {
@@ -2648,6 +2736,14 @@ async function init() {
     if (EMBEDDED.top) state.topImg = await loadImage(EMBEDDED.top);
     if (EMBEDDED.side) state.sideImg = await loadImage(EMBEDDED.side);
     extractSlices(state.sheetImg, state.slices);
+  } else {
+    const demo = buildDemoStripCanvas();
+    titleText.textContent = "Demo · Retro Coupe";
+    state.slices = demo.slices;
+    els.slices.value = String(demo.slices);
+    state.sheetImg = demo.canvas;
+    extractSlices(demo.canvas, demo.slices);
+    metaText.textContent = `Demo · ${demo.slices} slices · Drop PNG or Load PNG`;
   }
   requestAnimationFrame(tick);
 }

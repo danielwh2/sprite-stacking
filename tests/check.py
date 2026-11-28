@@ -170,6 +170,7 @@ for needle in (
     'id="sunRange"',
     'id="propInput"',
     'id="recordBtn"',
+    'buildDemoStripCanvas',
     'drawWetReflection',
     'snowMask',
     'getCachedPropSprite',
