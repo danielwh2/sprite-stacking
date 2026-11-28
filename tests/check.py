@@ -22,6 +22,7 @@ from articulate import (  # noqa: E402
     MAT_MATTE,
     MAT_SATIN,
     VoxelVolume,
+    build_rig_viewer,
     export_part,
     write_rig_manifest,
 )
@@ -201,5 +202,22 @@ with tempfile.TemporaryDirectory() as td:
     # Verify default matte-only volume omits materials.png cleanly
     m_plain = export_part(vb, Path(td), "plain")
     assert "materials" not in m_plain and not (Path(td) / "plain_materials.png").exists()
+
+    # 10. Standalone 3D articulated rig viewer embeds slices/normals/emissive/materials and rig controls.
+    rig_html_path = Path(td) / "rig_viewer.html"
+    build_rig_viewer(rig_p, rig_html_path, title="Test Rig")
+    rig_html = rig_html_path.read_text(encoding="utf-8")
+    for needle in (
+        '"title": "Test Rig"',
+        '"slicesUri": "data:image/png;base64,',
+        '"normalsUri": "data:image/png;base64,',
+        '"emissiveUri": "data:image/png;base64,',
+        '"materialsUri": "data:image/png;base64,',
+        'id="partsList"',
+        'id="explodeRange"',
+        'id="animBtn"',
+        'id="stageBtn"',
+    ):
+        assert needle in rig_html, f"missing {needle} in 3D rig viewer HTML"
 
 print("ok")

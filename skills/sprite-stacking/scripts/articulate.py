@@ -8,6 +8,8 @@ declarative `rig.json` hinge manifest.
 """
 from __future__ import annotations
 
+import argparse
+import base64
 import json
 import math
 from pathlib import Path
@@ -572,3 +574,65 @@ def write_rig_manifest(out_dir: Path, parts_meta: list[dict], bounds: tuple[int,
     out = Path(out_dir) / "rig.json"
     out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return out
+
+
+def _file_data_uri(path: Path) -> str:
+    return "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -> Path:
+    """Embed a multi-part `rig.json` and all part strips into a self-contained 3D HTML rig viewer."""
+    rig_path = Path(rig_path)
+    out_path = Path(out_path)
+    rig_dir = rig_path.parent
+    rig = json.loads(rig_path.read_text(encoding="utf-8"))
+    template_path = Path(__file__).with_name("rig_viewer.html")
+    html = template_path.read_text(encoding="utf-8")
+
+    embedded_parts = []
+    for p in rig["parts"]:
+        ep = {
+            "name": p["name"],
+            "w": int(p["w"]),
+            "l": int(p["l"]),
+            "h": int(p["h"]),
+            "offset": p["offset"],
+            "pivot": p["pivot"],
+            "axis": p.get("axis"),
+            "voxels": int(p.get("voxels", 0)),
+            "slicesUri": _file_data_uri(rig_dir / p["slices"]),
+        }
+        if p.get("normals") and (rig_dir / p["normals"]).exists():
+            ep["normalsUri"] = _file_data_uri(rig_dir / p["normals"])
+        if p.get("emissive") and (rig_dir / p["emissive"]).exists():
+            ep["emissiveUri"] = _file_data_uri(rig_dir / p["emissive"])
+        if p.get("materials") and (rig_dir / p["materials"]).exists():
+            ep["materialsUri"] = _file_data_uri(rig_dir / p["materials"])
+        embedded_parts.append(ep)
+
+    payload = {
+        "title": title or rig_dir.parent.name or rig_dir.name,
+        "bounds": rig["bounds"],
+        "center": rig["center"],
+        "parts": embedded_parts,
+    }
+    marker = "/*__EMBEDDED_RIG__*/null"
+    if marker not in html:
+        raise RuntimeError(f"Template marker not found in {template_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html.replace(marker, json.dumps(payload), 1), encoding="utf-8")
+    return out_path
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Build a standalone 3D HTML viewer from an articulated rig.json.")
+    p.add_argument("rig", type=Path, help="Path to rig.json exported by write_rig_manifest()")
+    p.add_argument("--html", type=Path, required=True, help="Output self-contained interactive 3D HTML viewer")
+    p.add_argument("--title", type=str, default=None, help="Optional viewer header title")
+    a = p.parse_args()
+    out = build_rig_viewer(a.rig, a.html, title=a.title)
+    print(f"3D rig viewer -> {out}")
+
+
+if __name__ == "__main__":
+    main()
