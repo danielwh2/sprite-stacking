@@ -16,7 +16,15 @@ from views_to_slices import (  # noqa: E402
     thin_runs,
     views_to_slices,
 )
-from articulate import VoxelVolume, export_part, write_rig_manifest  # noqa: E402
+from articulate import (  # noqa: E402
+    MAT_CHROME,
+    MAT_GLASS,
+    MAT_MATTE,
+    MAT_SATIN,
+    VoxelVolume,
+    export_part,
+    write_rig_manifest,
+)
 
 RED, DRK, TYR, BARK, LEAF = (210, 40, 50), (40, 50, 70), (30, 30, 34), (110, 70, 40), (60, 150, 70)
 
@@ -163,18 +171,35 @@ for needle in (
 ):
     assert needle in viewer_html, f"missing {needle} in viewer HTML"
 
-# 9. Articulated multi-part rig export writes trimmed slices, normals, emissive, and valid rig.json.
+# 9. Articulated multi-part rig export writes trimmed slices, normals, emissive, materials, and valid rig.json.
 with tempfile.TemporaryDirectory() as td:
-    v = VoxelVolume(16, 16, 12)
-    v.box(4, 11, 4, 11, 2, 9, (200, 120, 60))
-    v.set(7, 11, 6, (255, 240, 200), emissive=True)
+    v = VoxelVolume(20, 20, 14)
+    v.rrect_prism(2, 17, 2, 17, 1, 10, r=4.0, col=(180, 176, 170), taper_bottom=2.0, material=MAT_SATIN)
+    v.rrect_prism(2, 17, 2, 17, 10, 12, r=4.0, col=(230, 200, 150), wall=2.0, material=MAT_CHROME)
+    v.box(5, 14, 5, 14, 10, 10, (18, 20, 26), material=MAT_GLASS)
+    v.engrave(2, 3, 5, 14, 3, 8, (40, 40, 46), axis="y", step=3, width=1, material=MAT_MATTE)
+    v.apply_patina((140, 74, 42), x0=15, x1=17, threshold=0.45, seed=3)
+    v.foliage_tuft(14, 4, 12, 3, 2, 1, (84, 104, 42), seed=7)
+    v.set(9, 17, 6, (255, 240, 200), emissive=True)
+    # Check hollow bezel center stays open above glass
+    assert not v.occ[12, 9, 9], "rrect_prism hollow bezel filled its center"
+    assert v.mat[11, 2, 9] == MAT_CHROME, "chrome bezel material not set"
+    assert v.mat[10, 9, 9] == MAT_GLASS, "glass center material not set"
+    # Check bevel_edges trims a 3-axis outer box corner without eroding flat interior faces
+    vb = VoxelVolume(10, 10, 10)
+    vb.box(2, 7, 2, 7, 2, 7, (120, 120, 120))
+    vb.bevel_edges(1)
+    assert not vb.occ[2, 2, 2], "bevel_edges failed to trim outer 3-axis corner"
+    assert vb.occ[4, 4, 2], "bevel_edges eroded a flat face voxel"
     v.shade_surface()
-    m = export_part(v, Path(td), "door", pivot=(4.0, 11.0, 2.0), axis="z")
-    rig_p = write_rig_manifest(Path(td), [m], (16, 16, 12))
+    m = export_part(v, Path(td), "shell", pivot=(9.5, 9.5, 1.0), axis="z")
+    rig_p = write_rig_manifest(Path(td), [m], (20, 20, 14))
     rig = _json.loads(rig_p.read_text())
-    assert rig["parts"][0]["w"] == 8 and rig["parts"][0]["h"] == 8
-    assert (Path(td) / "door_slices.png").exists()
-    assert (Path(td) / "door_normals.png").exists()
-    assert (Path(td) / "door_emissive.png").exists()
+    assert rig["parts"][0]["materials"] == "shell_materials.png"
+    for fn in ("shell_slices.png", "shell_normals.png", "shell_emissive.png", "shell_materials.png"):
+        assert (Path(td) / fn).exists(), f"missing {fn}"
+    # Verify default matte-only volume omits materials.png cleanly
+    m_plain = export_part(vb, Path(td), "plain")
+    assert "materials" not in m_plain and not (Path(td) / "plain_materials.png").exists()
 
 print("ok")

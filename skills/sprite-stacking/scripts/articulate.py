@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Reusable voxel sculpt, hollowing, and articulated multi-part sprite-stack exporter.
+"""Reusable voxel sculpt, material-channel, and articulated multi-part sprite-stack exporter.
 
-Builds ultra-detailed pixel-art objects (vehicles with opening doors/hoods/interiors,
-mechs with articulated joints, cutaway machines) as real horizontal slice strips (`slices.png`,
-optional `normals.png` and `emissive.png`) plus a declarative `rig.json` hinge manifest.
-Every part also projects a 4-view sheet (`views.png`) compatible with `views_to_slices.py`.
+Builds high-detail pixel-art objects (hardware with rounded shells/bezels, vehicles with
+opening doors/hoods/interiors, consoles with hinged lids, organic foliage) as real horizontal
+slice strips (`slices.png`, `normals.png`, optional `emissive.png` & `materials.png`) plus a
+declarative `rig.json` hinge manifest.
 """
 from __future__ import annotations
 
@@ -19,30 +19,88 @@ from views_to_slices import compute_normals
 
 OUT_INK = (22, 24, 30)
 
+# Discrete material tags packed into optional `{name}_materials.png`:
+#   R = id * 85 (0, 85, 170, 255), G = roughness [0..255], B = metallic [0..255], A = 255
+MAT_MATTE = 0   # matte plastic, rubber, wood, stone, foliage (diffuse only)
+MAT_SATIN = 1   # brushed aluminum, painted chassis, anodized metal (soft specular)
+MAT_CHROME = 2  # polished stainless bezel, rims, lens rings (sharp metallic glint)
+MAT_GLASS = 3   # CRT/LCD glass, windshields, lenses (sharp dielectric glint)
+
+_MAT_LUT = np.array(
+    [
+        [0, 235, 0],     # MAT_MATTE
+        [85, 120, 170],  # MAT_SATIN
+        [170, 24, 255],  # MAT_CHROME
+        [255, 16, 40],   # MAT_GLASS
+    ],
+    dtype=np.uint8,
+)
+
+
+def _hash3(x: np.ndarray, y: np.ndarray, z: np.ndarray, seed: int) -> np.ndarray:
+    """Deterministic [0, 1) uint32 spatial hash for organic pixel-art variation."""
+    s_term = np.uint32((int(seed) * 1442695041) & 0xFFFFFFFF)
+    with np.errstate(over="ignore"):
+        n = (
+            x.astype(np.uint32) * np.uint32(374761393)
+            + y.astype(np.uint32) * np.uint32(668265263)
+            + z.astype(np.uint32) * np.uint32(2147483647)
+            + s_term
+        )
+        n = (n ^ (n >> np.uint32(13))) * np.uint32(1274126177)
+        n = n ^ (n >> np.uint32(16))
+    return (n & np.uint32(0xFFFF)).astype(np.float32) / 65535.0
+
+
+def _sdf_rrect(x: np.ndarray, y: np.ndarray, x0: float, x1: float, y0: float, y1: float, r: float) -> np.ndarray:
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    r_clamped = max(0.0, min(float(r), 0.5 * (x1 - x0), 0.5 * (y1 - y0)))
+    hx = 0.5 * (x1 - x0) - r_clamped
+    hy = 0.5 * (y1 - y0) - r_clamped
+    qx = np.abs(x - cx) - hx
+    qy = np.abs(y - cy) - hy
+    return np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_clamped
+
 
 class VoxelVolume:
-    """Typed 3D pixel-art canvas [H, L, W] (z up, y front = +y, x right) with emissive channel."""
+    """Typed 3D pixel-art canvas [H, L, W] (z up, y front = +y, x right) with emissive & material channels."""
 
     def __init__(self, W: int, L: int, H: int):
         self.W, self.L, self.H = int(W), int(L), int(H)
         self.occ = np.zeros((self.H, self.L, self.W), dtype=bool)
         self.rgb = np.zeros((self.H, self.L, self.W, 3), dtype=np.uint8)
         self.emi = np.zeros((self.H, self.L, self.W), dtype=bool)
+        self.mat = np.zeros((self.H, self.L, self.W), dtype=np.uint8)
 
-    def set(self, x: float, y: float, z: float, col, emissive: bool = False):
+    def set(self, x: float, y: float, z: float, col, emissive: bool = False, material: int = MAT_MATTE):
         xi, yi, zi = int(round(x)), int(round(y)), int(round(z))
         if 0 <= xi < self.W and 0 <= yi < self.L and 0 <= zi < self.H:
             self.occ[zi, yi, xi] = True
             self.rgb[zi, yi, xi] = col
             self.emi[zi, yi, xi] = bool(emissive)
+            self.mat[zi, yi, xi] = int(material) & 3
 
     def clear(self, x: float, y: float, z: float):
         xi, yi, zi = int(round(x)), int(round(y)), int(round(z))
         if 0 <= xi < self.W and 0 <= yi < self.L and 0 <= zi < self.H:
             self.occ[zi, yi, xi] = False
             self.emi[zi, yi, xi] = False
+            self.mat[zi, yi, xi] = MAT_MATTE
 
-    def box(self, x0, x1, y0, y1, z0, z1, col=(0, 0, 0), fill: bool = True, emissive: bool = False):
+    def box(
+        self,
+        x0,
+        x1,
+        y0,
+        y1,
+        z0,
+        z1,
+        col=(0, 0, 0),
+        fill: bool = True,
+        emissive: bool = False,
+        material: int = MAT_MATTE,
+    ):
         xa = max(0, int(math.floor(min(x0, x1))))
         xb = min(self.W - 1, int(math.ceil(max(x0, x1))))
         ya = max(0, int(math.floor(min(y0, y1))))
@@ -55,11 +113,25 @@ class VoxelVolume:
             self.occ[za : zb + 1, ya : yb + 1, xa : xb + 1] = True
             self.rgb[za : zb + 1, ya : yb + 1, xa : xb + 1] = col
             self.emi[za : zb + 1, ya : yb + 1, xa : xb + 1] = bool(emissive)
+            self.mat[za : zb + 1, ya : yb + 1, xa : xb + 1] = int(material) & 3
         else:
             self.occ[za : zb + 1, ya : yb + 1, xa : xb + 1] = False
             self.emi[za : zb + 1, ya : yb + 1, xa : xb + 1] = False
+            self.mat[za : zb + 1, ya : yb + 1, xa : xb + 1] = MAT_MATTE
 
-    def cyl_x(self, cy, cz, r, x0, x1, col=(0, 0, 0), fill: bool = True, r_in: float = 0.0, emissive: bool = False):
+    def cyl_x(
+        self,
+        cy,
+        cz,
+        r,
+        x0,
+        x1,
+        col=(0, 0, 0),
+        fill: bool = True,
+        r_in: float = 0.0,
+        emissive: bool = False,
+        material: int = MAT_MATTE,
+    ):
         xa = max(0, int(math.floor(min(x0, x1))))
         xb = min(self.W - 1, int(math.ceil(max(x0, x1))))
         ya = max(0, int(math.floor(cy - r)))
@@ -76,11 +148,25 @@ class VoxelVolume:
                 self.occ[za : zb + 1, ya : yb + 1, x][m] = True
                 self.rgb[za : zb + 1, ya : yb + 1, x][m] = col
                 self.emi[za : zb + 1, ya : yb + 1, x][m] = bool(emissive)
+                self.mat[za : zb + 1, ya : yb + 1, x][m] = int(material) & 3
             else:
                 self.occ[za : zb + 1, ya : yb + 1, x][m] = False
                 self.emi[za : zb + 1, ya : yb + 1, x][m] = False
+                self.mat[za : zb + 1, ya : yb + 1, x][m] = MAT_MATTE
 
-    def cyl_y(self, cx, cz, r, y0, y1, col=(0, 0, 0), fill: bool = True, r_in: float = 0.0, emissive: bool = False):
+    def cyl_y(
+        self,
+        cx,
+        cz,
+        r,
+        y0,
+        y1,
+        col=(0, 0, 0),
+        fill: bool = True,
+        r_in: float = 0.0,
+        emissive: bool = False,
+        material: int = MAT_MATTE,
+    ):
         ya = max(0, int(math.floor(min(y0, y1))))
         yb = min(self.L - 1, int(math.ceil(max(y0, y1))))
         xa = max(0, int(math.floor(cx - r)))
@@ -97,11 +183,25 @@ class VoxelVolume:
                 self.occ[za : zb + 1, y, xa : xb + 1][m] = True
                 self.rgb[za : zb + 1, y, xa : xb + 1][m] = col
                 self.emi[za : zb + 1, y, xa : xb + 1][m] = bool(emissive)
+                self.mat[za : zb + 1, y, xa : xb + 1][m] = int(material) & 3
             else:
                 self.occ[za : zb + 1, y, xa : xb + 1][m] = False
                 self.emi[za : zb + 1, y, xa : xb + 1][m] = False
+                self.mat[za : zb + 1, y, xa : xb + 1][m] = MAT_MATTE
 
-    def cyl_z(self, cx, cy, r, z0, z1, col=(0, 0, 0), fill: bool = True, r_in: float = 0.0, emissive: bool = False):
+    def cyl_z(
+        self,
+        cx,
+        cy,
+        r,
+        z0,
+        z1,
+        col=(0, 0, 0),
+        fill: bool = True,
+        r_in: float = 0.0,
+        emissive: bool = False,
+        material: int = MAT_MATTE,
+    ):
         za = max(0, int(math.floor(min(z0, z1))))
         zb = min(self.H - 1, int(math.ceil(max(z0, z1))))
         xa = max(0, int(math.floor(cx - r)))
@@ -118,19 +218,229 @@ class VoxelVolume:
                 self.occ[z, ya : yb + 1, xa : xb + 1][m] = True
                 self.rgb[z, ya : yb + 1, xa : xb + 1][m] = col
                 self.emi[z, ya : yb + 1, xa : xb + 1][m] = bool(emissive)
+                self.mat[z, ya : yb + 1, xa : xb + 1][m] = int(material) & 3
             else:
                 self.occ[z, ya : yb + 1, xa : xb + 1][m] = False
                 self.emi[z, ya : yb + 1, xa : xb + 1][m] = False
+                self.mat[z, ya : yb + 1, xa : xb + 1][m] = MAT_MATTE
 
-    def tube(self, p0, p1, r, col, emissive: bool = False):
+    def tube(self, p0, p1, r, col, emissive: bool = False, material: int = MAT_MATTE):
         a, b = np.asarray(p0, float), np.asarray(p1, float)
         steps = max(2, int(math.ceil(float(np.linalg.norm(b - a)) * 2.4)))
         for i in range(steps + 1):
             p = a + (b - a) * (i / steps)
-            self.box(p[0] - r, p[0] + r, p[1] - r, p[1] + r, p[2] - r, p[2] + r, col, fill=True, emissive=emissive)
+            self.box(
+                p[0] - r, p[0] + r, p[1] - r, p[1] + r, p[2] - r, p[2] + r,
+                col, fill=True, emissive=emissive, material=material,
+            )
+
+    def rrect_prism(
+        self,
+        x0,
+        x1,
+        y0,
+        y1,
+        z0,
+        z1,
+        r: float,
+        col=(0, 0, 0),
+        *,
+        fill: bool = True,
+        wall: float = 0.0,
+        taper_bottom: float = 0.0,
+        taper_top: float = 0.0,
+        bevel_z: float = 0.0,
+        emissive: bool = False,
+        material: int = MAT_MATTE,
+    ):
+        """Sculpt a rounded-rectangle prism (or hollow bezel when `wall > 0`) with optional curved
+        pebble tapers (`taper_bottom`, `taper_top`) and top/bottom edge bevels (`bevel_z`).
+        """
+        xa = max(0, int(math.floor(min(x0, x1))))
+        xb = min(self.W - 1, int(math.ceil(max(x0, x1))))
+        ya = max(0, int(math.floor(min(y0, y1))))
+        yb = min(self.L - 1, int(math.ceil(max(y0, y1))))
+        za = max(0, int(math.floor(min(z0, z1))))
+        zb = min(self.H - 1, int(math.ceil(max(z0, z1))))
+        if xa > xb or ya > yb or za > zb:
+            return
+        yy, xx = np.mgrid[ya : yb + 1, xa : xb + 1].astype(np.float32)
+        span_z = max(1.0, float(zb - za))
+        for z in range(za, zb + 1):
+            inset = 0.0
+            if taper_bottom > 0.0:
+                u = max(0.0, 1.0 - (z - za) / max(1.0, min(span_z, taper_bottom * 1.6)))
+                inset += taper_bottom * (1.0 - math.sqrt(max(0.0, 1.0 - (u * 0.96) ** 2)))
+            if taper_top > 0.0:
+                u = max(0.0, 1.0 - (zb - z) / max(1.0, min(span_z, taper_top * 1.6)))
+                inset += taper_top * (1.0 - math.sqrt(max(0.0, 1.0 - (u * 0.96) ** 2)))
+            if bevel_z > 0.0:
+                d_edge = min(z - za, zb - z)
+                if d_edge < bevel_z:
+                    inset += (bevel_z - d_edge) * 0.65
+            rx0, rx1 = min(x0, x1) + inset, max(x0, x1) - inset
+            ry0, ry1 = min(y0, y1) + inset, max(y0, y1) - inset
+            if rx0 >= rx1 or ry0 >= ry1:
+                continue
+            rz = max(0.0, r - inset * 0.8)
+            d = _sdf_rrect(xx, yy, rx0, rx1, ry0, ry1, rz)
+            m = d <= 0.0
+            if wall > 0.0:
+                d_in = _sdf_rrect(xx, yy, rx0 + wall, rx1 - wall, ry0 + wall, ry1 - wall, max(0.0, rz - wall * 0.85))
+                m &= d_in > 0.0
+            if fill:
+                self.occ[z, ya : yb + 1, xa : xb + 1][m] = True
+                self.rgb[z, ya : yb + 1, xa : xb + 1][m] = col
+                self.emi[z, ya : yb + 1, xa : xb + 1][m] = bool(emissive)
+                self.mat[z, ya : yb + 1, xa : xb + 1][m] = int(material) & 3
+            else:
+                self.occ[z, ya : yb + 1, xa : xb + 1][m] = False
+                self.emi[z, ya : yb + 1, xa : xb + 1][m] = False
+                self.mat[z, ya : yb + 1, xa : xb + 1][m] = MAT_MATTE
+
+    def foliage_tuft(
+        self,
+        cx: float,
+        cy: float,
+        cz: float,
+        rx: float,
+        ry: float,
+        rz: float,
+        col_main,
+        col_hi=None,
+        col_sh=None,
+        *,
+        seed: int = 1,
+        jitter: float = 0.36,
+        material: int = MAT_MATTE,
+    ):
+        """Sculpt an organic notched pixel-art leaf, moss, or canopy cluster (never a rigid sphere)."""
+        xa = max(0, int(math.floor(cx - rx)))
+        xb = min(self.W - 1, int(math.ceil(cx + rx)))
+        ya = max(0, int(math.floor(cy - ry)))
+        yb = min(self.L - 1, int(math.ceil(cy + ry)))
+        za = max(0, int(math.floor(cz - rz)))
+        zb = min(self.H - 1, int(math.ceil(cz + rz)))
+        if xa > xb or ya > yb or za > zb:
+            return
+        if col_hi is None:
+            col_hi = tuple(min(255, int(c * 1.24 + 12)) for c in col_main)
+        if col_sh is None:
+            col_sh = tuple(max(0, int(c * 0.68 - 6)) for c in col_main)
+        zz, yy, xx = np.mgrid[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        dx = (xx - cx) / max(1.0, float(rx))
+        dy = (yy - cy) / max(1.0, float(ry))
+        dz = (zz - cz) / max(1.0, float(rz))
+        j = (_hash3(xx, yy, zz, seed) - 0.5) * jitter
+        m = (dx * dx + dy * dy + dz * dz + j) <= 0.92
+        hi = m & (zz >= zb - 1) & (yy <= cy)
+        sh = m & ~hi & ((yy > cy + ry * 0.3) | (zz < cz))
+        mid = m & ~hi & ~sh
+
+        sl_occ = self.occ[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        sl_rgb = self.rgb[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        sl_emi = self.emi[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        sl_mat = self.mat[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        sl_occ[m] = True
+        sl_rgb[mid] = col_main
+        sl_rgb[hi] = col_hi
+        sl_rgb[sh] = col_sh
+        sl_emi[m] = False
+        sl_mat[m] = int(material) & 3
+
+    def engrave(
+        self,
+        x0,
+        x1,
+        y0,
+        y1,
+        z0,
+        z1,
+        col,
+        *,
+        axis: str = "x",
+        step: int = 3,
+        width: int = 1,
+        material: int | None = None,
+    ):
+        """Paint repeating vents, speaker grilles, or etched lines onto occupied voxels in a region."""
+        xa = max(0, int(math.floor(min(x0, x1))))
+        xb = min(self.W - 1, int(math.ceil(max(x0, x1))))
+        ya = max(0, int(math.floor(min(y0, y1))))
+        yb = min(self.L - 1, int(math.ceil(max(y0, y1))))
+        za = max(0, int(math.floor(min(z0, z1))))
+        zb = min(self.H - 1, int(math.ceil(max(z0, z1))))
+        if xa > xb or ya > yb or za > zb:
+            return
+        step = max(1, int(step))
+        width = max(1, int(width))
+        zz, yy, xx = np.mgrid[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        if axis == "x":
+            stripe = ((xx - xa) % step) < width
+        elif axis == "y":
+            stripe = ((yy - ya) % step) < width
+        else:
+            stripe = ((zz - za) % step) < width
+        sl_occ = self.occ[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        m = sl_occ & stripe
+        self.rgb[za : zb + 1, ya : yb + 1, xa : xb + 1][m] = col
+        if material is not None:
+            self.mat[za : zb + 1, ya : yb + 1, xa : xb + 1][m] = int(material) & 3
+
+    def apply_patina(
+        self,
+        col,
+        *,
+        x0=None,
+        x1=None,
+        y0=None,
+        y1=None,
+        z0=None,
+        z1=None,
+        scale: float = 0.14,
+        threshold: float = 0.64,
+        seed: int = 1,
+        material: int | None = None,
+    ):
+        """Apply smooth organic weathering/patina patches onto occupied voxels (zero boxy noise)."""
+        xa = 0 if x0 is None else max(0, int(math.floor(x0)))
+        xb = self.W - 1 if x1 is None else min(self.W - 1, int(math.ceil(x1)))
+        ya = 0 if y0 is None else max(0, int(math.floor(y0)))
+        yb = self.L - 1 if y1 is None else min(self.L - 1, int(math.ceil(y1)))
+        za = 0 if z0 is None else max(0, int(math.floor(z0)))
+        zb = self.H - 1 if z1 is None else min(self.H - 1, int(math.ceil(z1)))
+        if xa > xb or ya > yb or za > zb:
+            return
+        zz, yy, xx = np.mgrid[za : zb + 1, ya : yb + 1, xa : xb + 1].astype(np.float32)
+        ph = float(seed) * 1.37
+        field = (
+            np.sin(xx * scale + yy * scale * 0.55 + ph) * 0.38
+            + np.sin(xx * scale * 0.45 - yy * scale * 0.82 + zz * scale * 0.6 + ph * 1.7) * 0.34
+            + np.cos(xx * scale * 1.65 + yy * scale * 1.35 - zz * scale * 0.9 - ph) * 0.28
+        ) * 0.5 + 0.5
+        sl_occ = self.occ[za : zb + 1, ya : yb + 1, xa : xb + 1]
+        m = sl_occ & (field >= threshold)
+        self.rgb[za : zb + 1, ya : yb + 1, xa : xb + 1][m] = col
+        if material is not None:
+            self.mat[za : zb + 1, ya : yb + 1, xa : xb + 1][m] = int(material) & 3
+
+    def bevel_edges(self, passes: int = 1):
+        """Trim sharp exposed outer box corners into crisp pixel chamfers without eroding thin parts."""
+        for _ in range(max(1, int(passes))):
+            occ = self.occ
+            p = np.pad(occ, 1, mode="constant", constant_values=False)
+            nx = p[1:-1, 1:-1, :-2].astype(np.uint8) + p[1:-1, 1:-1, 2:].astype(np.uint8)
+            ny = p[1:-1, :-2, 1:-1].astype(np.uint8) + p[1:-1, 2:, 1:-1].astype(np.uint8)
+            nz = p[:-2, 1:-1, 1:-1].astype(np.uint8) + p[2:, 1:-1, 1:-1].astype(np.uint8)
+            # Only trim true 3-axis outer corners (one neighbor on each of x, y, z -> total 3)
+            # so flat faces, edges, and thin 2px posts stay completely intact.
+            corner = occ & (nx == 1) & (ny == 1) & (nz == 1)
+            self.occ[corner] = False
+            self.emi[corner] = False
+            self.mat[corner] = MAT_MATTE
 
     def shade_surface(self, warm_top: float = 1.14, cool_shadow: float = 0.76, z_ao_min: float = 0.85):
-        """Apply crisp 3-tone hue-shifted directional shading while preserving emissive pixels."""
+        """Apply crisp 3-tone hue-shifted directional shading while respecting emissive & chrome/glass."""
         occ = self.occ & ~self.emi
         H, L, W = self.H, self.L, self.W
         top_open = np.zeros_like(self.occ)
@@ -147,10 +457,12 @@ class VoxelVolume:
         bot_open[1:] = ~self.occ[:-1]
 
         rgb = self.rgb.astype(np.float32)
+        gloss = (self.mat == MAT_CHROME) | (self.mat == MAT_GLASS)
         m_top = occ & top_open
-        rgb[m_top, 0] = np.clip(rgb[m_top, 0] * warm_top + 9, 0, 255)
-        rgb[m_top, 1] = np.clip(rgb[m_top, 1] * (warm_top - 0.02) + 7, 0, 255)
-        rgb[m_top, 2] = np.clip(rgb[m_top, 2] * (warm_top - 0.07) + 3, 0, 255)
+        top_boost = np.where(gloss[m_top], warm_top + 0.08, warm_top)
+        rgb[m_top, 0] = np.clip(rgb[m_top, 0] * top_boost + 9, 0, 255)
+        rgb[m_top, 1] = np.clip(rgb[m_top, 1] * (top_boost - 0.02) + 7, 0, 255)
+        rgb[m_top, 2] = np.clip(rgb[m_top, 2] * (top_boost - 0.07) + 3, 0, 255)
 
         m_sh = occ & ~top_open & (right_open | bot_open) & ~left_open
         rgb[m_sh, 0] = np.clip(rgb[m_sh, 0] * cool_shadow - 4, 0, 255)
@@ -178,6 +490,12 @@ class VoxelVolume:
         vol[m, 3] = 255
         return vol
 
+    def to_material_volume(self) -> np.ndarray:
+        vol = np.zeros((self.H, self.L, self.W, 4), dtype=np.uint8)
+        vol[self.occ, :3] = _MAT_LUT[self.mat[self.occ]]
+        vol[self.occ, 3] = 255
+        return vol
+
 
 def export_part(
     vol: VoxelVolume,
@@ -189,8 +507,9 @@ def export_part(
     axis: str | None = None,
     export_normals: bool = True,
     export_emissive: bool = True,
+    export_materials: bool = True,
 ) -> dict:
-    """Trim a part to its tight occupied box and save slices.png (+ normals.png, emissive.png)."""
+    """Trim a part to its tight occupied box and save slices.png (+ normals, emissive, materials)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     zs, ys, xs = np.nonzero(vol.occ)
@@ -211,7 +530,14 @@ def export_part(
         "l": int(y1 - y0),
         "h": int(z1 - z0),
         "offset": [float(origin[0] + x0), float(origin[1] + y0), float(origin[2] + z0)],
-        "pivot": [float(p) for p in (pivot if pivot is not None else (origin[0] + (x0 + x1) * 0.5, origin[1] + (y0 + y1) * 0.5, origin[2] + z0))],
+        "pivot": [
+            float(p)
+            for p in (
+                pivot
+                if pivot is not None
+                else (origin[0] + (x0 + x1) * 0.5, origin[1] + (y0 + y1) * 0.5, origin[2] + z0)
+            )
+        ],
         "axis": axis,
         "slices": slices_path.name,
         "voxels": int(vol.occ.sum()),
@@ -227,6 +553,12 @@ def export_part(
         ep_path = out_dir / f"{name}_emissive.png"
         Image.fromarray(estrip).save(ep_path)
         meta["emissive"] = ep_path.name
+    if export_materials and (vol.occ & (vol.mat != MAT_MATTE)).any():
+        mat = vol.to_material_volume()[z0:z1, y0:y1, x0:x1]
+        mstrip = np.concatenate(list(mat), axis=1)
+        mp_path = out_dir / f"{name}_materials.png"
+        Image.fromarray(mstrip).save(mp_path)
+        meta["materials"] = mp_path.name
     return meta
 
 
