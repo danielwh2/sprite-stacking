@@ -1,5 +1,9 @@
 # sprite-stacking
 
+[![Try Sprite Stacking on Socialistic](https://socialistic.ai/api/embed/sprite-stacking-f27629?lang=en)](https://socialistic.ai/en/skill/sprite-stacking-f27629?utm_source=github&utm_medium=readme&utm_campaign=20261203-trending-skills-active-repos&utm_content=badge)
+
+[Carve a 4-view sheet into a spinning turntable online](https://socialistic.ai/en/skill/sprite-stacking-f27629?utm_source=github&utm_medium=readme&utm_campaign=20261203-trending-skills-active-repos&utm_content=hyperlink) — no local Python or account needed.
+
 An agent skill that turns four pixel art views into fake-3D sprites you can spin. By Daniel White.
 
 ![MIT](https://img.shields.io/badge/licence-MIT-111?style=flat-square)
