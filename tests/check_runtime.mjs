@@ -235,6 +235,9 @@ for (let y = 0; y < sB.height; y++) {
   atlasData.set(sB.data.subarray(y * sB.width * 4, (y + 1) * sB.width * 4), (sA.height + y) * atlasW * 4);
 }
 const rigMeta = { atlas: { parts: { a: { y: 0, w: 6, l: 8, h: 4 }, b: { y: 8, w: 4, l: 6, h: 3 } } } };
+const vADirect = decodeStripVolume(sA, { name: "a", w: 6, l: 8, h: 4 });
+const vAAtlas = decodeAtlasPart({ slices: { width: atlasW, height: atlasH, data: atlasData } }, rigMeta, { name: "a", w: 6, l: 8, h: 4 });
+assert.deepEqual(Array.from(vAAtlas.occ), Array.from(vADirect.occ), "atlas decode row-0 occupancy mismatch");
 const vBDirect = decodeStripVolume(sB, { name: "b", w: 4, l: 6, h: 3 });
 const vBAtlas = decodeAtlasPart({ slices: { width: atlasW, height: atlasH, data: atlasData } }, rigMeta, { name: "b", w: 4, l: 6, h: 3 });
 assert.deepEqual(Array.from(vBAtlas.occ), Array.from(vBDirect.occ), "atlas decode occupancy mismatch");

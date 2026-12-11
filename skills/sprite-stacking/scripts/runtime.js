@@ -117,9 +117,9 @@ export function createStage(aw, ah) {
  * `slices`: `{ width, height, data }` (ImageData or equivalent Uint8ClampedArray/Uint8Array view).
  * Validates `slices.width === w * h` and `slices.height === l` so mismatched strips fail loudly.
  */
-export function decodeStripVolume(slices, meta, { normals = null, materials = null, emissive = null, yOffset = 0 } = {}) {
+export function decodeStripVolume(slices, meta, { normals = null, materials = null, emissive = null, yOffset = 0, isAtlas = false } = {}) {
   const { w, l, h } = meta;
-  if (yOffset === 0 && (slices.width !== w * h || slices.height !== l)) {
+  if (!isAtlas && yOffset === 0 && (slices.width !== w * h || slices.height !== l)) {
     throw new Error(`Strip mismatch for ${meta.name || "part"}: got ${slices.width}x${slices.height}, expected ${w * h}x${l}`);
   }
   if (slices.width < w * h || yOffset + l > slices.height) {
@@ -1009,6 +1009,7 @@ export function decodeAtlasPart(atlasImages, rigMeta, partMeta) {
     materials: atlasImages.materials || null,
     emissive: atlasImages.emissive || null,
     yOffset: row.y,
+    isAtlas: true,
   });
 }
 
