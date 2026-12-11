@@ -398,4 +398,12 @@ with tempfile.TemporaryDirectory() as td:
     for needle in ('"parent": "wing_r"', '"limits": [-72.0, 0.0]', '"initialAngle": -30.0', 'computePartTransforms', 'drawPartInverse', 'id="spreadRange"'):
         assert needle in v2_html, f"missing {needle} in upgraded rig_viewer.html"
 
+# 21. Zero-dependency JS animation/kinematics runtime self-check (runs when Node is available).
+import shutil as _shutil
+import subprocess as _subprocess
+if _shutil.which("node"):
+    rt_test = Path(__file__).resolve().with_name("check_runtime.mjs")
+    assert rt_test.exists(), f"missing {rt_test}"
+    _subprocess.run(["node", str(rt_test)], check=True)
+
 print("ok")
