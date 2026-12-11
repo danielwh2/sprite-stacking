@@ -31,10 +31,12 @@ from articulate import (  # noqa: E402
     carve_wheel_wells,
     export_decal,
     export_part,
+    pack_rig_atlas,
     render_rig_preview,
     validate_rig,
     write_rig_manifest,
 )
+from vfx import BUILDERS as VFX_BUILDERS, export_vfx_pack  # noqa: E402
 
 RED, DRK, TYR, BARK, LEAF = (210, 40, 50), (40, 50, 70), (30, 30, 34), (110, 70, 40), (60, 150, 70)
 
@@ -405,5 +407,46 @@ if _shutil.which("node"):
     rt_test = Path(__file__).resolve().with_name("check_runtime.mjs")
     assert rt_test.exists(), f"missing {rt_test}"
     _subprocess.run(["node", str(rt_test)], check=True)
+
+# 22. Crisp binary-alpha pixel-art VFX strip generator + manifest + contact sheet.
+with tempfile.TemporaryDirectory() as td:
+    vdir = Path(td) / "vfx"
+    vprev = Path(td) / "vfx_check.png"
+    vman_p = export_vfx_pack(vdir, list(VFX_BUILDERS.keys()), preview_path=vprev)
+    vman = _json.loads(vman_p.read_text(encoding="utf-8"))
+    assert set(vman.keys()) == set(VFX_BUILDERS.keys()), f"missing VFX keys: {set(VFX_BUILDERS) - set(vman)}"
+    for name, meta in vman.items():
+        arr = np.array(Image.open(vdir / meta["path"]).convert("RGBA"))
+        assert arr.shape == (meta["fh"], meta["frames"] * meta["fw"], 4), f"{name}: bad strip shape {arr.shape}"
+        alpha_vals = set(np.unique(arr[..., 3]).tolist())
+        assert alpha_vals <= {0, 255}, f"{name}: non-binary blurry alpha values {alpha_vals}"
+        assert (arr[..., 3] == 255).sum() > 20, f"{name}: strip is nearly empty"
+    assert vprev.exists()
+    with Image.open(vprev) as vp:
+        assert vp.size[0] >= 200
+
+# 23. Single-atlas rig bundler packs multi-part strips with pixel-exact parity & viewer support.
+with tempfile.TemporaryDirectory() as td:
+    td_p = Path(td)
+    va = VoxelVolume(18, 20, 10)
+    va.box(2, 15, 2, 17, 0, 8, (140, 150, 160), material=MAT_SATIN)
+    vb = VoxelVolume(18, 20, 10)
+    vb.box(6, 11, 6, 13, 8, 9, (250, 200, 60), emissive=True, material=MAT_CHROME)
+    ma = export_part(va, td_p, "base", pivot=(9, 10, 4))
+    mb = export_part(vb, td_p, "cap", pivot=(9, 10, 8), axis="z", parent="base", limits=(-90, 90))
+    rp = write_rig_manifest(td_p, [ma, mb], (18, 20, 10))
+    am = pack_rig_atlas(rp)
+    assert (td_p / am["slices"]).exists() and (td_p / am["normals"]).exists()
+    assert (td_p / am["emissive"]).exists() and (td_p / am["materials"]).exists()
+    # Verify exact pixel recovery from atlas row matches individual part strip!
+    atlas_arr = np.array(Image.open(td_p / am["slices"]).convert("RGBA"))
+    cap_arr = np.array(Image.open(td_p / mb["slices"]).convert("RGBA"))
+    row_c = am["parts"]["cap"]
+    assert np.array_equal(atlas_arr[row_c["y"] : row_c["y"] + row_c["l"], : row_c["w"] * row_c["h"]], cap_arr)
+    assert not validate_rig(rp), f"packed atlas rig failed validation: {validate_rig(rp)}"
+    ah_p = td_p / "atlas_viewer.html"
+    build_rig_viewer(rp, ah_p, title="Atlas Rig")
+    ah_txt = ah_p.read_text(encoding="utf-8")
+    assert '"atlas": {' in ah_txt and "decodePartVolumeFromPixels" in ah_txt and '"slicesUri"' in ah_txt
 
 print("ok")

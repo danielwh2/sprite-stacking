@@ -9,6 +9,9 @@ import {
   rotZXY,
   createStage,
   decodeStripVolume,
+  decodeAtlasPart,
+  decodeVfxStrip,
+  blitVfxFrame,
   composeHierarchy,
   makeLight,
   drawVolumeInverse,
@@ -218,6 +221,35 @@ assert.equal(accelPitchPeak > 0.06, true, `expected positive forward-accel pitch
 assert.equal(brakePitchTrough < -0.02, true, `expected opposite braking-flare pitch, got ${brakePitchTrough}`);
 assert.equal(kAudit.maxTurnRateDeg < 90, true, `sudden yaw spike detected: ${kAudit.maxTurnRateDeg.toFixed(1)} deg/s`);
 assert.equal(maxPineBend > 4.0, true, `downwash failed to bend east pine outward: max bx=${maxPineBend}`);
+
+// 6. decodeAtlasPart matches per-part strip decode pixel-for-pixel, and blitVfxFrame depth-tests inside zBuf.
+const sA = makeBoxStrip(6, 8, 4, [200, 70, 50]);
+const sB = makeBoxStrip(4, 6, 3, [60, 180, 220]);
+const atlasW = Math.max(sA.width, sB.width);
+const atlasH = sA.height + sB.height;
+const atlasData = new Uint8ClampedArray(atlasW * atlasH * 4);
+for (let y = 0; y < sA.height; y++) {
+  atlasData.set(sA.data.subarray(y * sA.width * 4, (y + 1) * sA.width * 4), y * atlasW * 4);
+}
+for (let y = 0; y < sB.height; y++) {
+  atlasData.set(sB.data.subarray(y * sB.width * 4, (y + 1) * sB.width * 4), (sA.height + y) * atlasW * 4);
+}
+const rigMeta = { atlas: { parts: { a: { y: 0, w: 6, l: 8, h: 4 }, b: { y: 8, w: 4, l: 6, h: 3 } } } };
+const vBDirect = decodeStripVolume(sB, { name: "b", w: 4, l: 6, h: 3 });
+const vBAtlas = decodeAtlasPart({ slices: { width: atlasW, height: atlasH, data: atlasData } }, rigMeta, { name: "b", w: 4, l: 6, h: 3 });
+assert.deepEqual(Array.from(vBAtlas.occ), Array.from(vBDirect.occ), "atlas decode occupancy mismatch");
+assert.deepEqual(Array.from(vBAtlas.rgb), Array.from(vBDirect.rgb), "atlas decode rgb mismatch");
+
+// Depth-tested VFX blit: foreground occluder at depth=20 blocks VFX at depth=10, while VFX at depth=30 draws over it.
+const vfxRaw = makeBoxStrip(6, 6, 2, [255, 220, 60]);
+const vfxSheet = decodeVfxStrip(vfxRaw, { frames: 2, fw: 6, fh: 6, anchor: [3, 3] });
+stage.clear(packRgba(0, 0, 0));
+stage.zBuf[48 * 96 + 48] = 20;
+stage.buf32[48 * 96 + 48] = packRgba(10, 20, 30);
+blitVfxFrame(stage, vfxSheet, 0, 48, 48, 10);
+assert.equal(stage.buf32[48 * 96 + 48], packRgba(10, 20, 30), "VFX behind depth=20 wrongly overwrote foreground");
+blitVfxFrame(stage, vfxSheet, 1, 48, 48, 30);
+assert.equal(stage.buf32[48 * 96 + 48], packRgba(255, 220, 60), "VFX in front of depth=20 failed to render");
 
 console.log(
   `runtime check ok (holes=0, stanceSlide=0, minLegSep=${gAudit.minClearanceDeg.toFixed(1)}deg, ` +

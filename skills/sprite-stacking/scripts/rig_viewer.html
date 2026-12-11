@@ -234,13 +234,8 @@ function imgPixels(img) {
   return g.getImageData(0, 0, img.width, img.height).data;
 }
 
-function decodePartVolume(partMeta, slicesImg, normalsImg, emissiveImg, materialsImg) {
+function decodePartVolumeFromPixels(partMeta, sData, sw, yRow0, nData, eData, mData) {
   const { w, l, h } = partMeta;
-  const data = imgPixels(slicesImg);
-  const nData = normalsImg ? imgPixels(normalsImg) : null;
-  const eData = emissiveImg ? imgPixels(emissiveImg) : null;
-  const mData = materialsImg ? imgPixels(materialsImg) : null;
-  const sw = slicesImg.width;
   const n = w * l * h;
   const occ = new Uint8Array(n);
   const rgb = new Uint8Array(n * 3);
@@ -254,14 +249,14 @@ function decodePartVolume(partMeta, slicesImg, normalsImg, emissiveImg, material
     const xOff = z * w, zB = z * strideZ;
     let anyZ = 0;
     for (let y = 0; y < l; y++) {
-      const rImg = y * sw + xOff, rVol = zB + y * w;
+      const rImg = (yRow0 + y) * sw + xOff, rVol = zB + y * w;
       for (let x = 0; x < w; x++) {
         const pi = (rImg + x) * 4;
-        if (data[pi + 3] > 127) {
+        if (sData[pi + 3] > 127) {
           const vi = rVol + x, ri = vi * 3;
           occ[vi] = 1;
           anyZ = 1;
-          rgb[ri] = data[pi]; rgb[ri + 1] = data[pi + 1]; rgb[ri + 2] = data[pi + 2];
+          rgb[ri] = sData[pi]; rgb[ri + 1] = sData[pi + 1]; rgb[ri + 2] = sData[pi + 2];
           if (nData) {
             norm[ri] = nData[pi] / 127.5 - 1;
             norm[ri + 1] = nData[pi + 1] / 127.5 - 1;
@@ -312,6 +307,18 @@ function decodePartVolume(partMeta, slicesImg, normalsImg, emissiveImg, material
     }
   }
   return { count, x: sx, y: sy, z: sz, vol: { w, l, h, strideZ, occ, rgb, norm, emi, mat, sliceNonEmpty } };
+}
+
+function decodePartVolume(partMeta, slicesImg, normalsImg, emissiveImg, materialsImg) {
+  return decodePartVolumeFromPixels(
+    partMeta,
+    imgPixels(slicesImg),
+    slicesImg.width,
+    0,
+    normalsImg ? imgPixels(normalsImg) : null,
+    emissiveImg ? imgPixels(emissiveImg) : null,
+    materialsImg ? imgPixels(materialsImg) : null,
+  );
 }
 
 function rotAxis3(axis, rad) {
@@ -1332,13 +1339,28 @@ async function loadRigFromFiles(files) {
   };
   try {
     const parts = [];
-    for (const pm of rig.parts || []) {
-      const sImg = await loadOpt(pm.slices);
-      if (!sImg) throw new Error(`Missing ${pm.slices}`);
-      const [nImg, eImg, mImg] = await Promise.all([
-        loadOpt(pm.normals), loadOpt(pm.emissive), loadOpt(pm.materials),
+    const atlas = rig.atlas;
+    if (atlas && byName.has(atlas.slices)) {
+      const [sImg, nImg, eImg, mImg] = await Promise.all([
+        loadOpt(atlas.slices), loadOpt(atlas.normals), loadOpt(atlas.emissive), loadOpt(atlas.materials),
       ]);
-      parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
+      const sData = imgPixels(sImg);
+      const nData = nImg ? imgPixels(nImg) : null;
+      const eData = eImg ? imgPixels(eImg) : null;
+      const mData = mImg ? imgPixels(mImg) : null;
+      for (const pm of rig.parts || []) {
+        const row = atlas.parts[pm.name];
+        parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolumeFromPixels(pm, sData, sImg.width, row.y, nData, eData, mData) });
+      }
+    } else {
+      for (const pm of rig.parts || []) {
+        const sImg = await loadOpt(pm.slices);
+        if (!sImg) throw new Error(`Missing ${pm.slices}`);
+        const [nImg, eImg, mImg] = await Promise.all([
+          loadOpt(pm.normals), loadOpt(pm.emissive), loadOpt(pm.materials),
+        ]);
+        parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
+      }
     }
     const decals = [];
     for (const dm of rig.decals || []) {
@@ -1361,14 +1383,32 @@ async function init() {
     return;
   }
   const parts = [];
-  for (const pm of EMBEDDED_RIG.parts) {
+  if (EMBEDDED_RIG.atlas && EMBEDDED_RIG.atlas.slicesUri) {
+    const at = EMBEDDED_RIG.atlas;
     const [sImg, nImg, eImg, mImg] = await Promise.all([
-      loadImage(pm.slicesUri),
-      pm.normalsUri ? loadImage(pm.normalsUri) : null,
-      pm.emissiveUri ? loadImage(pm.emissiveUri) : null,
-      pm.materialsUri ? loadImage(pm.materialsUri) : null,
+      loadImage(at.slicesUri),
+      at.normalsUri ? loadImage(at.normalsUri) : null,
+      at.emissiveUri ? loadImage(at.emissiveUri) : null,
+      at.materialsUri ? loadImage(at.materialsUri) : null,
     ]);
-    parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
+    const sData = imgPixels(sImg);
+    const nData = nImg ? imgPixels(nImg) : null;
+    const eData = eImg ? imgPixels(eImg) : null;
+    const mData = mImg ? imgPixels(mImg) : null;
+    for (const pm of EMBEDDED_RIG.parts) {
+      const row = at.parts[pm.name];
+      parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolumeFromPixels(pm, sData, sImg.width, row.y, nData, eData, mData) });
+    }
+  } else {
+    for (const pm of EMBEDDED_RIG.parts) {
+      const [sImg, nImg, eImg, mImg] = await Promise.all([
+        loadImage(pm.slicesUri),
+        pm.normalsUri ? loadImage(pm.normalsUri) : null,
+        pm.emissiveUri ? loadImage(pm.emissiveUri) : null,
+        pm.materialsUri ? loadImage(pm.materialsUri) : null,
+      ]);
+      parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
+    }
   }
   const decals = [];
   for (const dm of EMBEDDED_RIG.decals || []) {

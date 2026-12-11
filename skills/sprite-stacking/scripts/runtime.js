@@ -117,10 +117,13 @@ export function createStage(aw, ah) {
  * `slices`: `{ width, height, data }` (ImageData or equivalent Uint8ClampedArray/Uint8Array view).
  * Validates `slices.width === w * h` and `slices.height === l` so mismatched strips fail loudly.
  */
-export function decodeStripVolume(slices, meta, { normals = null, materials = null, emissive = null } = {}) {
+export function decodeStripVolume(slices, meta, { normals = null, materials = null, emissive = null, yOffset = 0 } = {}) {
   const { w, l, h } = meta;
-  if (slices.width !== w * h || slices.height !== l) {
+  if (yOffset === 0 && (slices.width !== w * h || slices.height !== l)) {
     throw new Error(`Strip mismatch for ${meta.name || "part"}: got ${slices.width}x${slices.height}, expected ${w * h}x${l}`);
+  }
+  if (slices.width < w * h || yOffset + l > slices.height) {
+    throw new Error(`Atlas row out of bounds for ${meta.name || "part"}: need ${w * h}x(${yOffset}+${l}), atlas is ${slices.width}x${slices.height}`);
   }
   const sD = slices.data;
   const nD = normals ? normals.data : null;
@@ -142,7 +145,7 @@ export function decodeStripVolume(slices, meta, { normals = null, materials = nu
     let x0 = w, x1 = -1, y0 = l, y1 = -1;
     const xOff = z * w, zB = z * strideZ;
     for (let y = 0; y < l; y++) {
-      const rImg = y * sw + xOff, rVol = zB + y * w;
+      const rImg = (yOffset + y) * sw + xOff, rVol = zB + y * w;
       for (let x = 0; x < w; x++) {
         const pi = (rImg + x) * 4;
         if (sD[pi + 3] > 127) {
@@ -995,6 +998,84 @@ export function stepFlexibleProps(props, {
 /**
  * Audit a recorded rigid-body trajectory for sudden speed, acceleration, or angular-rate spikes.
  */
+/**
+ * Decode one part directly out of a packed rig atlas (`pack_rig_atlas()` in articulate.py).
+ */
+export function decodeAtlasPart(atlasImages, rigMeta, partMeta) {
+  const row = rigMeta.atlas?.parts?.[partMeta.name];
+  if (!row) throw new Error(`Part '${partMeta.name}' not found in rig.atlas.parts`);
+  return decodeStripVolume(atlasImages.slices, partMeta, {
+    normals: atlasImages.normals || null,
+    materials: atlasImages.materials || null,
+    emissive: atlasImages.emissive || null,
+    yOffset: row.y,
+  });
+}
+
+/**
+ * Decode a crisp 1px-outlined opaque VFX strip exported by `scripts/vfx.py`.
+ */
+export function decodeVfxStrip(imgData, spec) {
+  const { frames, fw, fh, anchor = [Math.floor(fw / 2), Math.floor(fh / 2)] } = spec;
+  if (imgData.width !== frames * fw || imgData.height !== fh) {
+    throw new Error(`VFX strip size mismatch: got ${imgData.width}x${imgData.height}, expected ${frames * fw}x${fh}`);
+  }
+  const data = imgData.data;
+  const sw = imgData.width;
+  const list = [];
+  for (let f = 0; f < frames; f++) {
+    const px32 = new Uint32Array(fw * fh);
+    const occ = new Uint8Array(fw * fh);
+    const xOff = f * fw;
+    for (let y = 0; y < fh; y++) {
+      const sRow = y * sw + xOff, dRow = y * fw;
+      for (let x = 0; x < fw; x++) {
+        const pi = (sRow + x) * 4;
+        if (data[pi + 3] > 127) {
+          occ[dRow + x] = 1;
+          px32[dRow + x] = packRgba(data[pi], data[pi + 1], data[pi + 2]);
+        }
+      }
+    }
+    list.push({ px32, occ });
+  }
+  return { frames, fw, fh, ax: anchor[0], ay: anchor[1], list };
+}
+
+/**
+ * Blit one opaque pixel-art VFX frame into `stage`, depth-tested against the shared `zBuf`.
+ */
+export function blitVfxFrame(stage, sheet, frameIdx, cx, cy, depth, { scale = 1.0, flipX = false, ignoreZ = false } = {}) {
+  const { aw, ah, buf32, zBuf } = stage;
+  const fi = clamp(Math.floor(frameIdx), 0, sheet.frames - 1);
+  const fr = sheet.list[fi];
+  const { fw, fh, ax, ay } = sheet;
+  const outW = Math.max(1, Math.round(fw * scale));
+  const outH = Math.max(1, Math.round(fh * scale));
+  const x0 = Math.round(cx - ax * scale);
+  const y0 = Math.round(cy - ay * scale);
+  const invS = 1.0 / scale;
+
+  for (let dy = 0; dy < outH; dy++) {
+    const py = y0 + dy;
+    if (py < 0 || py >= ah) continue;
+    const sy = Math.min(fh - 1, Math.floor(dy * invS));
+    const sRow = sy * fw, dRow = py * aw;
+    for (let dx = 0; dx < outW; dx++) {
+      const px = x0 + dx;
+      if (px < 0 || px >= aw) continue;
+      let sx = Math.min(fw - 1, Math.floor(dx * invS));
+      if (flipX) sx = fw - 1 - sx;
+      const si = sRow + sx;
+      if (!fr.occ[si]) continue;
+      const di = dRow + px;
+      if (!ignoreZ && depth <= zBuf[di]) continue;
+      if (!ignoreZ) zBuf[di] = depth;
+      buf32[di] = fr.px32[si];
+    }
+  }
+}
+
 export function auditKinematics(samples, dt) {
   let maxSpeed = 0, maxAccel = 0, maxTurnRateDeg = 0, maxPitchRateDeg = 0, maxRollRateDeg = 0;
   let prevVx = 0, prevVy = 0;

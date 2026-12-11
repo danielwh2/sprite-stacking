@@ -1645,14 +1645,101 @@ def render_rig_preview(
     return out_path
 
 
+def pack_rig_atlas(rig_path: Path, out_dir: Path | None = None) -> dict:
+    """Pack all per-part slice/normal/material/emissive strips vertically into 1-4 shared atlas PNGs.
+
+    Updates `rig.json["atlas"]` with vertical row offsets so browsers, games, and `rig_viewer.html`
+    can load an entire multi-part rig in 1-4 image decodes instead of 4 * N separate PNG files.
+    """
+    rig_path = Path(rig_path)
+    rig_dir = rig_path.parent
+    dst_dir = Path(out_dir) if out_dir is not None else rig_dir
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    rig = json.loads(rig_path.read_text(encoding="utf-8"))
+    parts = rig.get("parts", [])
+    if not parts:
+        raise ValueError(f"{rig_path} contains no parts")
+
+    max_w = max(int(p["w"]) * int(p["h"]) for p in parts)
+    total_h = sum(int(p["l"]) for p in parts)
+    has_norm = any(p.get("normals") and (rig_dir / p["normals"]).exists() for p in parts)
+    has_emi = any(p.get("emissive") and (rig_dir / p["emissive"]).exists() for p in parts)
+    has_mat = any(p.get("materials") and (rig_dir / p["materials"]).exists() for p in parts)
+
+    a_slices = np.zeros((total_h, max_w, 4), dtype=np.uint8)
+    a_norm = np.zeros((total_h, max_w, 4), dtype=np.uint8) if has_norm else None
+    a_emi = np.zeros((total_h, max_w, 4), dtype=np.uint8) if has_emi else None
+    a_mat = np.zeros((total_h, max_w, 4), dtype=np.uint8) if has_mat else None
+
+    part_rows: dict[str, dict] = {}
+    y = 0
+    for p in parts:
+        w, l, h = int(p["w"]), int(p["l"]), int(p["h"])
+        sw = w * h
+        s_arr = np.array(Image.open(rig_dir / p["slices"]).convert("RGBA"), dtype=np.uint8)
+        if s_arr.shape != (l, sw, 4):
+            raise ValueError(f"{p['slices']}: expected {sw}x{l}, got {s_arr.shape[1]}x{s_arr.shape[0]}")
+        a_slices[y : y + l, :sw] = s_arr
+        if a_norm is not None:
+            if p.get("normals") and (rig_dir / p["normals"]).exists():
+                a_norm[y : y + l, :sw] = np.array(Image.open(rig_dir / p["normals"]).convert("RGBA"), dtype=np.uint8)
+            else:
+                solid = s_arr[..., 3] > 127
+                a_norm[y : y + l, :sw][solid] = (128, 128, 255, 255)
+        if a_emi is not None and p.get("emissive") and (rig_dir / p["emissive"]).exists():
+            a_emi[y : y + l, :sw] = np.array(Image.open(rig_dir / p["emissive"]).convert("RGBA"), dtype=np.uint8)
+        if a_mat is not None and p.get("materials") and (rig_dir / p["materials"]).exists():
+            a_mat[y : y + l, :sw] = np.array(Image.open(rig_dir / p["materials"]).convert("RGBA"), dtype=np.uint8)
+        part_rows[p["name"]] = {"y": y, "w": w, "l": l, "h": h}
+        y += l
+
+    atlas_meta: dict = {
+        "width": int(max_w),
+        "height": int(total_h),
+        "slices": "atlas_slices.png",
+        "parts": part_rows,
+    }
+    Image.fromarray(a_slices).save(dst_dir / "atlas_slices.png")
+    if a_norm is not None:
+        Image.fromarray(a_norm).save(dst_dir / "atlas_normals.png")
+        atlas_meta["normals"] = "atlas_normals.png"
+    if a_emi is not None:
+        Image.fromarray(a_emi).save(dst_dir / "atlas_emissive.png")
+        atlas_meta["emissive"] = "atlas_emissive.png"
+    if a_mat is not None:
+        Image.fromarray(a_mat).save(dst_dir / "atlas_materials.png")
+        atlas_meta["materials"] = "atlas_materials.png"
+
+    rig["atlas"] = atlas_meta
+    rig_path.write_text(json.dumps(rig, indent=2) + "\n", encoding="utf-8")
+    return atlas_meta
+
+
 def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -> Path:
-    """Embed a multi-part `rig.json` (plus optional crisp 3D decals) into a self-contained HTML viewer."""
+    """Embed a multi-part `rig.json` (plus optional packed atlas & crisp 3D decals) into a standalone HTML viewer."""
     rig_path = Path(rig_path)
     out_path = Path(out_path)
     rig_dir = rig_path.parent
     rig = json.loads(rig_path.read_text(encoding="utf-8"))
     template_path = Path(__file__).with_name("rig_viewer.html")
     html = template_path.read_text(encoding="utf-8")
+
+    atlas = rig.get("atlas")
+    use_atlas = bool(atlas and (rig_dir / atlas["slices"]).exists())
+    embedded_atlas = None
+    if use_atlas:
+        embedded_atlas = {
+            "width": int(atlas["width"]),
+            "height": int(atlas["height"]),
+            "parts": atlas["parts"],
+            "slicesUri": _file_data_uri(rig_dir / atlas["slices"]),
+        }
+        if atlas.get("normals") and (rig_dir / atlas["normals"]).exists():
+            embedded_atlas["normalsUri"] = _file_data_uri(rig_dir / atlas["normals"])
+        if atlas.get("emissive") and (rig_dir / atlas["emissive"]).exists():
+            embedded_atlas["emissiveUri"] = _file_data_uri(rig_dir / atlas["emissive"])
+        if atlas.get("materials") and (rig_dir / atlas["materials"]).exists():
+            embedded_atlas["materialsUri"] = _file_data_uri(rig_dir / atlas["materials"])
 
     embedded_parts = []
     for p in rig["parts"]:
@@ -1665,7 +1752,6 @@ def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -
             "pivot": p["pivot"],
             "axis": p.get("axis"),
             "voxels": int(p.get("voxels", 0)),
-            "slicesUri": _file_data_uri(rig_dir / p["slices"]),
         }
         if p.get("parent"):
             ep["parent"] = p["parent"]
@@ -1675,12 +1761,14 @@ def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -
             ep["initialAngle"] = float(p["initialAngle"])
         if p.get("attach"):
             ep["attach"] = p["attach"]
-        if p.get("normals") and (rig_dir / p["normals"]).exists():
-            ep["normalsUri"] = _file_data_uri(rig_dir / p["normals"])
-        if p.get("emissive") and (rig_dir / p["emissive"]).exists():
-            ep["emissiveUri"] = _file_data_uri(rig_dir / p["emissive"])
-        if p.get("materials") and (rig_dir / p["materials"]).exists():
-            ep["materialsUri"] = _file_data_uri(rig_dir / p["materials"])
+        if not use_atlas:
+            ep["slicesUri"] = _file_data_uri(rig_dir / p["slices"])
+            if p.get("normals") and (rig_dir / p["normals"]).exists():
+                ep["normalsUri"] = _file_data_uri(rig_dir / p["normals"])
+            if p.get("emissive") and (rig_dir / p["emissive"]).exists():
+                ep["emissiveUri"] = _file_data_uri(rig_dir / p["emissive"])
+            if p.get("materials") and (rig_dir / p["materials"]).exists():
+                ep["materialsUri"] = _file_data_uri(rig_dir / p["materials"])
         embedded_parts.append(ep)
 
     embedded_decals = []
@@ -1700,6 +1788,8 @@ def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -
         "parts": embedded_parts,
         "decals": embedded_decals,
     }
+    if embedded_atlas is not None:
+        payload["atlas"] = embedded_atlas
     marker = "/*__EMBEDDED_RIG__*/null"
     if marker not in html:
         raise RuntimeError(f"Template marker not found in {template_path}")
@@ -1709,15 +1799,16 @@ def build_rig_viewer(rig_path: Path, out_path: Path, title: str | None = None) -
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Validate, preview, or build a 3D HTML viewer from an articulated rig.json.")
+    p = argparse.ArgumentParser(description="Validate, pack atlas, preview, or build a 3D HTML viewer from rig.json.")
     p.add_argument("rig", type=Path, help="Path to rig.json exported by write_rig_manifest()")
+    p.add_argument("--atlas", action="store_true", help="Pack all part strips into 1-4 shared atlas_*.png sheets")
     p.add_argument("--html", type=Path, default=None, help="Output self-contained interactive 3D HTML viewer")
     p.add_argument("--preview", type=Path, default=None, help="Output multi-angle + posed + slice-spread check sheet PNG")
     p.add_argument("--check", action="store_true", help="Run structural, pivot, thin-part, and overlap validation")
     p.add_argument("--title", type=str, default=None, help="Optional viewer header title")
     a = p.parse_args()
-    if not (a.html or a.preview or a.check):
-        p.error("specify at least one of --check, --preview PATH, or --html PATH")
+    if not (a.html or a.preview or a.check or a.atlas):
+        p.error("specify at least one of --check, --atlas, --preview PATH, or --html PATH")
     if a.check:
         issues = validate_rig(a.rig)
         if not issues:
@@ -1727,6 +1818,9 @@ def main() -> None:
                 print(f"{it['level']}: [{it['part']}] ({it['code']}) {it['message']}")
             if any(it["level"] == "error" for it in issues):
                 raise SystemExit(1)
+    if a.atlas:
+        am = pack_rig_atlas(a.rig)
+        print(f"rig atlas ({am['width']}x{am['height']}, {len(am['parts'])} parts) -> {a.rig.parent / am['slices']}")
     if a.preview:
         out_p = render_rig_preview(a.rig, a.preview)
         print(f"rig preview -> {out_p}")
