@@ -11,10 +11,12 @@ from views_to_slices import (  # noqa: E402
     bevel_occ,
     build_html_viewer,
     build_preview,
+    check_view_alignment,
     compute_normals,
     detect_emissive,
     find_views,
     remove_background,
+    strip_outline,
     thin_runs,
     views_to_slices,
 )
@@ -25,8 +27,12 @@ from articulate import (  # noqa: E402
     MAT_SATIN,
     VoxelVolume,
     build_rig_viewer,
+    build_spinning_wheel,
+    carve_wheel_wells,
     export_decal,
     export_part,
+    render_rig_preview,
+    validate_rig,
     write_rig_manifest,
 )
 
@@ -150,6 +156,7 @@ assert (detect_emissive(np.zeros((4, 4, 4, 4), np.uint8))[..., 3] == 0).all()
 
 # 8. Viewer HTML embeds live lighting, Living Diorama Scene, Weather, and Play mode controls.
 import json as _json
+import re
 import tempfile
 with tempfile.TemporaryDirectory() as td:
     html_path = Path(td) / "viewer.html"
@@ -257,5 +264,138 @@ with tempfile.TemporaryDirectory() as td:
     assert prev_arr.shape[0] >= 240 and prev_arr.shape[1] >= 400, f"unexpected preview size {prev_arr.shape}"
     dark_swatch = (prev_arr[..., 0] < 24) & (prev_arr[..., 1] < 24) & (prev_arr[..., 2] < 30)
     assert dark_swatch.sum() > 2000, "missing 1:1 dark delivery-size swatch in check.png"
+
+# 13. Static community gallery (docs/) manifest, strip divisibility, and bundle integrity (when site checkout is present).
+docs_dir = Path(__file__).resolve().parents[1] / "docs"
+if (docs_dir / "gallery.json").exists():
+    gallery = _json.loads((docs_dir / "gallery.json").read_text(encoding="utf-8"))
+    sprites = gallery.get("sprites", [])
+    assert len(sprites) >= 8, f"expected starter sprites in docs/gallery.json, got {len(sprites)}"
+    seen_slugs = set()
+    for sp in sprites:
+        slug = sp["slug"]
+        assert slug not in seen_slugs, f"duplicate gallery slug {slug}"
+        seen_slugs.add(slug)
+        sh_p = docs_dir / sp["sheet"]
+        assert sh_p.exists(), f"missing gallery sheet {sh_p}"
+        with Image.open(sh_p) as im:
+            sw, sh = im.size
+        assert sw % sp["slices"] == 0, f"{slug}: {sw} not divisible by {sp['slices']}"
+        assert sw // sp["slices"] == sp["sliceWidth"] and sh == sp["sliceHeight"]
+        if sp.get("emissive"):
+            em_p = docs_dir / sp["emissive"]
+            assert em_p.exists(), f"missing emissive for {slug}"
+            with Image.open(em_p) as eim:
+                assert eim.size == (sw, sh), f"invalid emissive for {slug}"
+    gallery_html = (docs_dir / "gallery.html").read_text(encoding="utf-8")
+    for needle in ('id="grid"', 'id="inspectModal"', 'id="submitModal"', 'id="inspectThemeBtn"', 'gallery-data.js', 'stack.js'):
+        assert needle in gallery_html, f"missing {needle} in docs/gallery.html"
+    landing_html = (docs_dir / "index.html").read_text(encoding="utf-8")
+    for needle in ('gallery-data.js', 'stack.js', '/gallery#submit', 'npx skills add danielwh2/sprite-stacking'):
+        assert needle in landing_html, f"missing {needle} in docs/index.html"
+    for page, path, card in ((landing_html, "/", "og.png"), (gallery_html, "/gallery", "og-gallery.png")):
+        assert f'rel="canonical" href="https://sprite-stacking.dev{path}"' in page, f"canonical missing for {path}"
+        assert f'content="https://sprite-stacking.dev/{card}"' in page, f"share card missing for {path}"
+        assert "fonts.googleapis" not in page, f"{path} still loads Google Fonts"
+        with Image.open(docs_dir / card) as og:
+            assert og.size == (1200, 630), f"{card} is {og.size}, share cards are 1200x630"
+    for asset in ("icon.svg", "apple-touch-icon.png", "icon-512.png", "robots.txt", "sitemap.xml", "site.webmanifest", "404.html", "fonts/geist-pixel.woff2", "fonts/geist-mono.woff2"):
+        assert (docs_dir / asset).exists(), f"missing docs/{asset}"
+    landing_slugs = re.findall(r'(?<!dir: )"([a-z0-9-]+)"', re.search(r"const HERO = \[(.*?)\];[\s\S]*?const CARDS = \[(.*?)\];", landing_html).group(0))
+    assert set(landing_slugs) <= seen_slugs, f"landing references unknown sprites {set(landing_slugs) - seen_slugs}"
+    bundle_js = (docs_dir / "gallery-data.js").read_text(encoding="utf-8")
+    assert "window.GALLERY_SPRITES =" in bundle_js and sprites[0]["slug"] in bundle_js
+
+# 14. Articulated vehicle helpers: carve_wheel_wells hollows arches + paints inner liners; build_spinning_wheel rotates phases.
+body = VoxelVolume(60, 28, 16)
+body.box(4, 55, 2, 25, 1, 10, (220, 224, 232), material=MAT_SATIN)
+before_occ = int(body.occ.sum())
+carve_wheel_wells(body, axle_positions=(14, 46), side_edges=(2, 25), axis="x", radius=5.0, depth=4, z_center=2.5)
+assert int(body.occ.sum()) < before_occ, "carve_wheel_wells did not carve wheel arches"
+assert not body.occ[2, 2, 14] and not body.occ[2, 25, 46], "outer arch voxels should be empty"
+assert body.occ[2, 6, 14] and tuple(body.rgb[2, 6, 14]) == (18, 20, 26), "inner arch liner missing"
+assert body.occ[6, 14, 30], "center chassis outside wheel wells was eroded"
+
+wheel_phases = [build_spinning_wheel(p, style="police", radius=4.0, width=4, phases=4, axis="x") for p in range(4)]
+assert all(w.occ.sum() > 80 for w in wheel_phases), "wheel volume unexpectedly sparse"
+assert all(w.W % 2 == 1 for w in wheel_phases), "wheel footprint should have odd diameter for symmetric rotation"
+assert any(not np.array_equal(wheel_phases[0].rgb, wheel_phases[p].rgb) for p in range(1, 4)), "wheel phases do not rotate"
+assert (wheel_phases[0].mat == MAT_CHROME).any() and (wheel_phases[0].mat == MAT_MATTE).any(), "wheel materials missing"
+wheel_y = build_spinning_wheel(1, style="sport", radius=3.5, width=3, phases=4, axis="y")
+assert wheel_y.W == 3 and wheel_y.L % 2 == 1 and wheel_y.occ.sum() > 50, "axis='y' wheel shape invalid"
+
+# 15. strip_outline strips drawn ink outlines on bright shapes without eroding solid dark features (tires/barrels).
+dark_block = view(12, 12, [(2, 2, 10, 10, (26, 28, 32))])
+stripped_dark = strip_outline(dark_block, dark=70)
+assert np.array_equal(stripped_dark, dark_block), "strip_outline eroded solid dark pixels with no bright interior"
+bright_outlined = outlined(view(10, 10, [(0, 0, 10, 10, RED)]))
+stripped_bright = strip_outline(bright_outlined, dark=70)
+assert (stripped_bright[..., 0] > 180).sum() > (bright_outlined[..., 0] > 180).sum(), "strip_outline failed to strip ink border"
+
+# Proportion alignment warning flags mismatched raw views before fit() stretches them.
+bad_views = [view(20, 40, [(0, 0, 20, 40, RED)]), view(28, 18, [(0, 0, 28, 18, RED)]), view(20, 18, [(0, 0, 20, 18, RED)]), view(20, 18, [(0, 0, 20, 18, RED)])]
+assert check_view_alignment(bad_views), "expected proportion-mismatch warning for 40 vs 28 length"
+assert not check_view_alignment(car), f"unexpected alignment warning on matched car views: {check_view_alignment(car)}"
+
+# 16. compute_normals handles thin 1-voxel vertical plates/fins without flattening to (0,0,+1) everywhere.
+fin_vol = np.zeros((10, 12, 12, 4), np.uint8)
+fin_vol[1:9, 2:10, 6] = (*DRK, 255)  # 1-voxel-thick vertical tail fin along X=6
+fin_norms = compute_normals(fin_vol)
+assert (fin_norms[4, 5, 6, 0] != 128) or (fin_norms[4, 5, 6, 1] != 128), "thin vertical fin normal cancelled to pure +Z"
+assert fin_norms[8, 5, 6, 2] > 180, "top edge of vertical fin should still point upward"
+
+# 17. Vectorized VoxelVolume sculpting primitives: loft, ellipsoid, tapered_limb, mirror_x, cavity AO.
+hull = VoxelVolume(31, 44, 20)
+hull.loft(lambda u: (3.0 + 9.0 * np.sin(u * np.pi), 2.0, 14.0), 4, 39, axis="y", col=(110, 120, 105), wall=2.0, material=MAT_SATIN)
+assert not hull.occ[8, 22, 15] and hull.occ[8, 22, 4], "hollow loft filled interior or missed outer shell"
+hull.ellipsoid(15, 10, 12, 4, 5, 3, (40, 60, 80), material=MAT_GLASS)
+assert hull.occ[12, 10, 15] and hull.mat[12, 10, 15] == MAT_GLASS
+hull.tapered_limb((4, 22, 10), (1, 30, 6), 2.4, 1.2, (80, 60, 40), bands=2, band_col=(200, 150, 60), joint_r=2.5)
+hull.mirror_x(15.0, src="left")
+assert hull.occ[6, 30, 29] == hull.occ[6, 30, 1], "mirror_x failed to mirror limb across X=15"
+ao_before = hull.rgb.copy()
+hull.compute_cavity_ao(strength=0.22)
+assert hull.rgb.sum() <= ao_before.sum(), "cavity AO unexpectedly brightened voxels"
+
+# 18. Hierarchical rig.json (parent, limits, initialAngle) + validate_rig() defect detection + clean pass.
+with tempfile.TemporaryDirectory() as td:
+    td_p = Path(td)
+    v_body = VoxelVolume(24, 30, 14)
+    v_body.box(6, 18, 4, 25, 0, 11, (90, 104, 82), material=MAT_SATIN)
+    v_wing = VoxelVolume(24, 30, 14)
+    v_wing.box(18, 23, 12, 18, 5, 8, (76, 88, 70), material=MAT_SATIN)
+    v_pod = VoxelVolume(24, 30, 14)
+    v_pod.box(20, 23, 10, 19, 2, 5, (54, 58, 64), material=MAT_CHROME)
+    m_body = export_part(v_body, td_p, "fuselage", pivot=(12.0, 15.0, 6.0))
+    m_wing = export_part(v_wing, td_p, "wing_r", pivot=(18.0, 15.0, 7.0), axis="y", parent="fuselage", limits=(-72, 0), initial_angle=-30)
+    m_pod = export_part(v_pod, td_p, "pod_r", pivot=(21.5, 15.0, 5.0), axis="x", parent="wing_r", limits=(-15, 15))
+    rig_ok = write_rig_manifest(td_p, [m_body, m_wing, m_pod], (24, 30, 14))
+    issues_ok = validate_rig(rig_ok)
+    assert not issues_ok, f"valid hierarchical rig reported unexpected issues: {issues_ok}"
+
+    # Verify bad rig triggers floating_pivot, missing_parent, and thin_part warnings/errors!
+    bad_dir = td_p / "bad"
+    m_body_bad = export_part(v_body, bad_dir, "fuselage", pivot=(12.0, 15.0, 6.0))
+    v_thin = VoxelVolume(12, 12, 12)
+    v_thin.box(5, 5, 5, 5, 2, 9, (180, 180, 190))
+    m_bad_thin = export_part(v_thin, bad_dir, "antenna", pivot=(0.0, 0.0, 0.0), axis="z", parent="ghost_parent")
+    rig_bad = write_rig_manifest(bad_dir, [m_body_bad, m_bad_thin], (24, 30, 14))
+    codes = {it["code"] for it in validate_rig(rig_bad)}
+    assert {"missing_parent", "floating_pivot", "thin_part"} <= codes, f"validate_rig missed defects: {codes}"
+
+    # 19. render_rig_preview() renders crisp multi-panel sheet (rest, posed+pivots, slice-spread, exploded, 1:1 light/dark).
+    prev_rig = td_p / "rig_check.png"
+    render_rig_preview(rig_ok, prev_rig)
+    pr_arr = np.array(Image.open(prev_rig).convert("RGB"))
+    assert pr_arr.shape[0] >= 180 and pr_arr.shape[1] >= 360, f"unexpected rig preview size {pr_arr.shape}"
+    dark_box = (pr_arr[..., 0] < 24) & (pr_arr[..., 1] < 24) & (pr_arr[..., 2] < 30)
+    assert dark_box.sum() > 800, "missing 1:1 dark readability tile in rig_check.png"
+
+    # 20. Upgraded rig_viewer.html embeds inverse-mapped renderer, parent-child hierarchy, limits, and slice spread.
+    rig_v2 = td_p / "rig_v2.html"
+    build_rig_viewer(rig_ok, rig_v2, title="Hierarchy Check")
+    v2_html = rig_v2.read_text(encoding="utf-8")
+    for needle in ('"parent": "wing_r"', '"limits": [-72.0, 0.0]', '"initialAngle": -30.0', 'computePartTransforms', 'drawPartInverse', 'id="spreadRange"'):
+        assert needle in v2_html, f"missing {needle} in upgraded rig_viewer.html"
 
 print("ok")

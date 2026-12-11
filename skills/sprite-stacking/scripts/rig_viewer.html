@@ -138,6 +138,10 @@
     <input id="explodeRange" type="range" min="0" max="100" step="1" value="0" />
     <output id="explodeOut">0%</output>
   </label>
+  <label class="ctrl">Slices
+    <input id="spreadRange" type="range" min="100" max="260" step="5" value="100" />
+    <output id="spreadOut">1.0x</output>
+  </label>
   <label class="ctrl">Scale
     <input id="scaleRange" type="range" min="1" max="8" step="1" value="3" />
     <output id="scaleOut">3x</output>
@@ -167,6 +171,7 @@ const state = {
   pitch: 32,
   lightAz: 225,
   explode: 0,
+  spread: 1.0,
   scale: 3,
   shadow: true,
   outline: true,
@@ -196,6 +201,8 @@ const els = {
   lightOut: document.getElementById("lightOut"),
   explode: document.getElementById("explodeRange"),
   explodeOut: document.getElementById("explodeOut"),
+  spread: document.getElementById("spreadRange"),
+  spreadOut: document.getElementById("spreadOut"),
   scale: document.getElementById("scaleRange"),
   scaleOut: document.getElementById("scaleOut"),
   shadow: document.getElementById("shadowChk"),
@@ -236,16 +243,38 @@ function decodePartVolume(partMeta, slicesImg, normalsImg, emissiveImg, material
   const sw = slicesImg.width;
   const n = w * l * h;
   const occ = new Uint8Array(n);
+  const rgb = new Uint8Array(n * 3);
+  const norm = new Float32Array(n * 3);
+  const emi = new Uint8Array(n);
+  const mat = new Uint8Array(n);
+  const sliceNonEmpty = new Uint8Array(h);
   const strideZ = l * w;
 
   for (let z = 0; z < h; z++) {
     const xOff = z * w, zB = z * strideZ;
+    let anyZ = 0;
     for (let y = 0; y < l; y++) {
       const rImg = y * sw + xOff, rVol = zB + y * w;
       for (let x = 0; x < w; x++) {
-        if (data[(rImg + x) * 4 + 3] > 127) occ[rVol + x] = 1;
+        const pi = (rImg + x) * 4;
+        if (data[pi + 3] > 127) {
+          const vi = rVol + x, ri = vi * 3;
+          occ[vi] = 1;
+          anyZ = 1;
+          rgb[ri] = data[pi]; rgb[ri + 1] = data[pi + 1]; rgb[ri + 2] = data[pi + 2];
+          if (nData) {
+            norm[ri] = nData[pi] / 127.5 - 1;
+            norm[ri + 1] = nData[pi + 1] / 127.5 - 1;
+            norm[ri + 2] = nData[pi + 2] / 127.5 - 1;
+          } else {
+            norm[ri] = 0; norm[ri + 1] = 0; norm[ri + 2] = 1;
+          }
+          emi[vi] = (eData && eData[pi + 3] > 127) ? 1 : 0;
+          mat[vi] = mData ? Math.min(3, Math.round(mData[pi] / 85)) : 0;
+        }
       }
     }
+    sliceNonEmpty[z] = anyZ;
   }
 
   let count = 0;
@@ -270,35 +299,84 @@ function decodePartVolume(partMeta, slicesImg, normalsImg, emissiveImg, material
   }
 
   const sx = new Float32Array(count), sy = new Float32Array(count), sz = new Float32Array(count);
-  const sr = new Uint8Array(count), sg = new Uint8Array(count), sb = new Uint8Array(count);
-  const snx = new Float32Array(count), sny = new Float32Array(count), snz = new Float32Array(count);
-  const semi = new Uint8Array(count), smat = new Uint8Array(count);
-
   let k = 0;
   for (let z = 0; z < h; z++) {
-    const xOff = z * w, zB = z * strideZ;
+    const zB = z * strideZ;
     for (let y = 0; y < l; y++) {
-      const rImg = y * sw + xOff, rVol = zB + y * w;
+      const rVol = zB + y * w;
       for (let x = 0; x < w; x++) {
-        const vi = rVol + x;
-        if (!edge[vi]) continue;
-        const pi = (rImg + x) * 4;
+        if (!edge[rVol + x]) continue;
         sx[k] = x; sy[k] = y; sz[k] = z;
-        sr[k] = data[pi]; sg[k] = data[pi + 1]; sb[k] = data[pi + 2];
-        if (nData) {
-          snx[k] = nData[pi] / 127.5 - 1;
-          sny[k] = nData[pi + 1] / 127.5 - 1;
-          snz[k] = nData[pi + 2] / 127.5 - 1;
-        } else {
-          snx[k] = 0; sny[k] = 0; snz[k] = 1;
-        }
-        semi[k] = (eData && eData[pi + 3] > 127) ? 1 : 0;
-        smat[k] = mData ? Math.min(3, Math.round(mData[pi] / 85)) : 0;
         k++;
       }
     }
   }
-  return { count, x: sx, y: sy, z: sz, r: sr, g: sg, b: sb, nx: snx, ny: sny, nz: snz, emi: semi, mat: smat };
+  return { count, x: sx, y: sy, z: sz, vol: { w, l, h, strideZ, occ, rgb, norm, emi, mat, sliceNonEmpty } };
+}
+
+function rotAxis3(axis, rad) {
+  const c = Math.cos(rad), s = Math.sin(rad);
+  if (axis === "x") return [1, 0, 0, 0, c, -s, 0, s, c];
+  if (axis === "y") return [c, 0, s, 0, 1, 0, -s, 0, c];
+  if (axis === "z") return [c, -s, 0, s, c, 0, 0, 0, 1];
+  return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+}
+
+function mul3(a, b) {
+  return [
+    a[0] * b[0] + a[1] * b[3] + a[2] * b[6], a[0] * b[1] + a[1] * b[4] + a[2] * b[7], a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+    a[3] * b[0] + a[4] * b[3] + a[5] * b[6], a[3] * b[1] + a[4] * b[4] + a[5] * b[7], a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+    a[6] * b[0] + a[7] * b[3] + a[8] * b[6], a[6] * b[1] + a[7] * b[4] + a[8] * b[7], a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+  ];
+}
+
+function mulVec3(m, x, y, z) {
+  return [
+    m[0] * x + m[1] * y + m[2] * z,
+    m[3] * x + m[4] * y + m[5] * z,
+    m[6] * x + m[7] * y + m[8] * z,
+  ];
+}
+
+// Recursively resolve parent -> child 3x3 rotations and world offsets for every articulated part
+function computePartTransforms(parts, center, expK) {
+  const [rcx, rcy, rcz] = center;
+  const byName = new Map(parts.map((p) => [p.name, p]));
+  const resolved = new Map();
+  const visiting = new Set();
+
+  function solve(p) {
+    if (resolved.has(p.name)) return resolved.get(p.name);
+    if (visiting.has(p.name)) return { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0], visible: p.visible };
+    visiting.add(p.name);
+
+    const rad = ((p.angleDeg || 0) * Math.PI) / 180;
+    const Rloc = rotAxis3(p.axis, rad);
+    const [px, py, pz] = p.pivot;
+    const rp = mulVec3(Rloc, px, py, pz);
+    const ex = (p.mid[0] - rcx) * expK * 0.55;
+    const ey = (p.mid[1] - rcy) * expK * 0.55;
+    const ez = p.mid[2] * expK * 0.65;
+    const tloc = [px - rp[0] + ex, py - rp[1] + ey, pz - rp[2] + ez];
+
+    let R = Rloc, t = tloc, vis = p.visible;
+    if (p.parent && byName.has(p.parent)) {
+      const par = solve(byName.get(p.parent));
+      vis = vis && par.visible;
+      R = mul3(par.R, Rloc);
+      const rt = mulVec3(par.R, tloc[0], tloc[1], tloc[2]);
+      t = [rt[0] + par.t[0], rt[1] + par.t[1], rt[2] + par.t[2]];
+    }
+    const ro = mulVec3(R, p.offset[0], p.offset[1], p.offset[2]);
+    const base = [ro[0] + t[0] - rcx, ro[1] + t[1] - rcy, ro[2] + t[2] - rcz];
+    const res = { R, t, base, visible: vis };
+    resolved.set(p.name, res);
+    visiting.delete(p.name);
+    return res;
+  }
+
+  for (const p of parts) solve(p);
+  return resolved;
 }
 
 function decodeDecalImage(img) {
@@ -312,41 +390,17 @@ function decodeDecalImage(img) {
   return buf;
 }
 
-function drawProjectedDecal(d, { aw, ah, cx, cy, ct, st, squash, lift, sinE, cosE, rcx, rcy, rcz, expK, partId }) {
-  // Optional parent part hinge transform + visibility sync
-  let parent = d.part ? state.parts.find((p) => p.name === d.part) : null;
-  if (parent && !parent.visible) return;
-  let m00 = 1, m01 = 0, m02 = 0, m10 = 0, m11 = 1, m12 = 0, m20 = 0, m21 = 0, m22 = 1;
-  let px = 0, py = 0, pz = 0, ex = 0, ey = 0, ez = 0;
-  if (parent) {
-    const rad = (parent.angleDeg * Math.PI) / 180;
-    const rx = parent.axis === "x" ? rad : 0;
-    const ry = parent.axis === "y" ? rad : 0;
-    const rz = parent.axis === "z" ? rad : 0;
-    const cx0 = Math.cos(rx), sx0 = Math.sin(rx);
-    const cy0 = Math.cos(ry), sy0 = Math.sin(ry);
-    const cz0 = Math.cos(rz), sz0 = Math.sin(rz);
-    m00 = cz0 * cy0; m01 = cz0 * sy0 * sx0 - sz0 * cx0; m02 = cz0 * sy0 * cx0 + sz0 * sx0;
-    m10 = sz0 * cy0; m11 = sz0 * sy0 * sx0 + cz0 * cx0; m12 = sz0 * sy0 * cx0 - cz0 * sx0;
-    m20 = -sy0;      m21 = cy0 * sx0;                   m22 = cy0 * cx0;
-    [px, py, pz] = parent.pivot;
-    ex = (parent.mid[0] - rcx) * expK * 0.55;
-    ey = (parent.mid[1] - rcy) * expK * 0.55;
-    ez = parent.mid[2] * expK * 0.65;
-  }
+function drawProjectedDecal(d, { aw, ah, cx, cy, ct, st, squash, lift, sinE, cosE, rcx, rcy, rcz, xforms, partId }) {
+  // Optional parent part recursive hierarchy transform + visibility sync
+  const xf = d.part && xforms ? xforms.get(d.part) : null;
+  if (xf && !xf.visible) return;
+  const R = xf ? xf.R : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const t = xf ? xf.t : [0, 0, 0];
 
-  const xformVec = (v) => [
-    m00 * v[0] + m01 * v[1] + m02 * v[2],
-    m10 * v[0] + m11 * v[1] + m12 * v[2],
-    m20 * v[0] + m21 * v[1] + m22 * v[2],
-  ];
+  const xformVec = (v) => mulVec3(R, v[0], v[1], v[2]);
   const xformPt = (pt) => {
-    const lx = pt[0] - px, ly = pt[1] - py, lz = pt[2] - pz;
-    return [
-      m00 * lx + m01 * ly + m02 * lz + px + ex - rcx,
-      m10 * lx + m11 * ly + m12 * lz + py + ey - rcy,
-      m20 * lx + m21 * ly + m22 * lz + pz + ez - rcz,
-    ];
+    const rp = mulVec3(R, pt[0], pt[1], pt[2]);
+    return [rp[0] + t[0] - rcx, rp[1] + t[1] - rcy, rp[2] + t[2] - rcz];
   };
 
   const uW = xformVec(d.uAxis);
@@ -412,9 +466,17 @@ function drawProjectedDecal(d, { aw, ah, cx, cy, ct, st, squash, lift, sinE, cos
 
 function buildPartsUI() {
   partsList.innerHTML = "";
-  state.parts.forEach((p, idx) => {
+  const byName = new Map(state.parts.map((p) => [p.name, p]));
+  const depthOf = (p) => {
+    let d = 0, cur = p, guard = 0;
+    while (cur && cur.parent && byName.has(cur.parent) && guard++ < 16) { d++; cur = byName.get(cur.parent); }
+    return d;
+  };
+  state.parts.forEach((p) => {
     const row = document.createElement("div");
     row.className = "part-row";
+    const dep = depthOf(p);
+    if (dep > 0) row.style.marginLeft = `${Math.min(dep, 3) * 10}px`;
 
     const head = document.createElement("div");
     head.className = "part-head";
@@ -425,7 +487,7 @@ function buildPartsUI() {
     chk.type = "checkbox";
     chk.checked = p.visible;
     chk.addEventListener("change", () => { p.visible = chk.checked; });
-    lbl.append(chk, document.createTextNode(p.name));
+    lbl.append(chk, document.createTextNode(dep > 0 ? `↳ ${p.name}` : p.name));
     head.appendChild(lbl);
 
     const tag = document.createElement("span");
@@ -439,8 +501,9 @@ function buildPartsUI() {
       sRow.className = "slider-row";
       const rng = document.createElement("input");
       rng.type = "range";
-      rng.min = p.axis === "z" ? -180 : -90;
-      rng.max = p.axis === "z" ? 180 : 90;
+      const hasLim = Array.isArray(p.limits) && p.limits.length === 2;
+      rng.min = hasLim ? Math.min(p.limits[0], p.limits[1]) : (p.axis === "z" ? -180 : -90);
+      rng.max = hasLim ? Math.max(p.limits[0], p.limits[1]) : (p.axis === "z" ? 180 : 90);
       rng.step = 1;
       rng.value = Math.round(p.angleDeg || 0);
       const out = document.createElement("output");
@@ -511,132 +574,228 @@ function render(nowSec) {
   const cx = Math.round(aw * 0.5);
   const cy = Math.round(ah * 0.56 + state.bounds.h * 0.20 * lift);
   const expK = state.explode / 100;
+  const spread = state.spread;
+  const isSpread = spread > 1.05;
+  const spreadZ0 = state.bounds.h * 0.35;
+  const Rcam = [ct, -st, 0, st, ct, 0, 0, 0, 1];
+  const xforms = computePartTransforms(state.parts, state.center, expK);
 
-  // 1. Projected Bayer 4x4 ground shadow
+  // 1. Projected Bayer 4x4 ground shadow (recursive parent-child hierarchy)
   if (state.shadow && !state.midnight) {
     for (let pi = 0; pi < state.parts.length; pi++) {
       const p = state.parts[pi];
-      if (!p.visible) continue;
+      const xf = xforms.get(p.name);
+      if (!xf || !xf.visible) continue;
       const surf = p.surf;
-      const [ox, oy, oz] = p.offset;
-      const [px, py, pz] = p.pivot;
-      const rad = (p.angleDeg * Math.PI) / 180;
-      const rx = p.axis === "x" ? rad : 0;
-      const ry = p.axis === "y" ? rad : 0;
-      const rz = p.axis === "z" ? rad : 0;
-      const cx0 = Math.cos(rx), sx0 = Math.sin(rx);
-      const cy0 = Math.cos(ry), sy0 = Math.sin(ry);
-      const cz0 = Math.cos(rz), sz0 = Math.sin(rz);
-      const m00 = cz0 * cy0, m01 = cz0 * sy0 * sx0 - sz0 * cx0, m02 = cz0 * sy0 * cx0 + sz0 * sx0;
-      const m10 = sz0 * cy0, m11 = sz0 * sy0 * sx0 + cz0 * cx0, m12 = sz0 * sy0 * cx0 - cz0 * sx0;
-      const m20 = -sy0, m21 = cy0 * sx0, m22 = cy0 * cx0;
-      const ex = (p.mid[0] - rcx) * expK * 0.55;
-      const ey = (p.mid[1] - rcy) * expK * 0.55;
-      const ez = p.mid[2] * expK * 0.65;
+      const M = mul3(Rcam, xf.R);
+      const b0 = mulVec3(Rcam, xf.base[0], xf.base[1], xf.base[2]);
 
       for (let i = 0; i < surf.count; i += 2) {
-        const lx0 = surf.x[i] + ox - px, ly0 = surf.y[i] + oy - py, lz0 = surf.z[i] + oz - pz;
-        const vx = m00 * lx0 + m01 * ly0 + m02 * lz0 + px + ex - rcx;
-        const vy = m10 * lx0 + m11 * ly0 + m12 * lz0 + py + ey - rcy;
-        const vz = Math.max(0, m20 * lx0 + m21 * ly0 + m22 * lz0 + pz + ez - rcz);
-        const wx = ct * vx - st * vy;
-        const wy = st * vx + ct * vy;
-        const sxp = Math.round(cx + wx - lx * vz * 0.55 + 2);
-        const syp = Math.round(cy + (wy - ly * vz * 0.45 + 2) * squash);
+        const lx0 = surf.x[i], ly0 = surf.y[i], lz0 = surf.z[i];
+        const wx = M[0] * lx0 + M[1] * ly0 + M[2] * lz0 + b0[0];
+        const wy = M[3] * lx0 + M[4] * ly0 + M[5] * lz0 + b0[1];
+        let wz = M[6] * lx0 + M[7] * ly0 + M[8] * lz0 + b0[2];
+        if (isSpread) wz = spreadZ0 + (wz - spreadZ0) * spread;
+        wz = Math.max(0, wz);
+        const sxp = Math.round(cx + wx - lx * wz * 0.55 + 2);
+        const syp = Math.round(cy + (wy - ly * wz * 0.45 + 2) * squash);
         if (sxp < 0 || sxp >= aw || syp < 0 || syp >= ah) continue;
-        const dense = vz < 10 ? 12 : 7;
+        const dense = wz < 10 ? 12 : 7;
         if (BAYER4[(syp & 3) * 4 + (sxp & 3)] < dense) {
-          buf32[syp * aw + sxp] = vz < 10 ? shCol1 : shCol2;
+          buf32[syp * aw + sxp] = wz < 10 ? shCol1 : shCol2;
         }
       }
     }
   }
 
-  // 2. Depth-buffered articulated 3D part splat with material-aware Blinn-Phong lighting
+  // Material-aware 4-band pixel-art cel + Blinn-Phong shader
+  const shadeVoxel = (r8, g8, b8, wnx, wny, wnz, matId, isEmi) => {
+    if (isEmi) {
+      const boost = state.midnight ? 1.25 : 1.12;
+      return packRgba(
+        Math.min(255, Math.round(r8 * boost + 18)),
+        Math.min(255, Math.round(g8 * boost + 14)),
+        Math.min(255, Math.round(b8 * boost + 10)),
+      );
+    }
+    const ndl = clamp(wnx * lx + wny * ly + wnz * lz, -1, 1);
+    const amb = state.midnight ? 0.62 : 1.0;
+    const cel = (ndl > 0.55 ? 1.15 : ndl > 0.12 ? 1.02 : ndl > -0.35 ? 0.87 : 0.72) * amb;
+    const ndh = clamp(wnx * hx + wny * hy + wnz * hz, 0, 1);
+    let spec = 0;
+    if (matId === 1 && ndh > 0.84) spec = 16;
+    else if (matId === 2 && ndh > 0.82) spec = ndh > 0.91 ? 52 : 24;
+    else if (matId === 3 && ndh > 0.90) spec = 48;
+    return packRgba(
+      clamp(Math.round(r8 * cel + spec), 0, 255),
+      clamp(Math.round(g8 * cel + spec * 0.97), 0, 255),
+      clamp(Math.round(b8 * cel * (state.midnight ? 1.08 : 1.0) + spec * 0.94), 0, 255),
+    );
+  };
+
+  // 2. Watertight multi-axis inverse-mapped articulated rasterizer (zero pinholes, zero +2px cross-bloat!)
+  function drawPartInverse(part, M, b0, partId) {
+    const vol = part.surf.vol;
+    const { w, l, h, strideZ, occ, rgb, norm, mat, emi, sliceNonEmpty } = vol;
+    const detXY = M[0] * (M[4] * squash - M[7] * lift) - M[1] * (M[3] * squash - M[6] * lift);
+    const detXZ = M[0] * (M[5] * squash - M[8] * lift) - M[2] * (M[3] * squash - M[6] * lift);
+    const detYZ = M[1] * (M[5] * squash - M[8] * lift) - M[2] * (M[4] * squash - M[7] * lift);
+
+    const useXY = isSpread || (Math.abs(detXY) >= Math.abs(detXZ) && Math.abs(detXY) >= Math.abs(detYZ) && Math.abs(detXY) >= 0.16);
+    const useXZ = !useXY && Math.abs(detXZ) >= Math.abs(detYZ) && Math.abs(detXZ) >= 0.16;
+    const useYZ = !useXY && !useXZ && Math.abs(detYZ) >= 0.16;
+
+    if (useXY && Math.abs(detXY) >= 0.08) {
+      const A11 = M[0], A12 = M[1], A21 = M[3] * squash - M[6] * lift, A22 = M[4] * squash - M[7] * lift;
+      const invDet = 1.0 / detXY;
+      const zStep = (!isSpread && (Math.abs(M[2]) > 0.30 || Math.abs(M[5] * squash - M[8] * lift) > 0.94)) ? 0.5 : 1.0;
+      for (let zf = 0; zf < h - 0.01; zf += zStep) {
+        const z = Math.min(h - 1, Math.floor(zf));
+        if (!sliceNonEmpty[z]) continue;
+        const zB = z * strideZ, depthBias = (zf - z) > 0.25 ? -0.25 : 0.0;
+        const wx0 = b0[0] + M[2] * zf, wy0 = b0[1] + M[5] * zf;
+        let wz0 = b0[2] + M[8] * zf;
+        if (isSpread) wz0 = spreadZ0 + (wz0 - spreadZ0) * spread;
+        const sx0 = cx + wx0, sy0 = cy + wy0 * squash - wz0 * lift;
+        const c1x = sx0 + A11 * (w - 1), c1y = sy0 + A21 * (w - 1);
+        const c2x = sx0 + A12 * (l - 1), c2y = sy0 + A22 * (l - 1);
+        const c3x = c1x + A12 * (l - 1), c3y = c1y + A22 * (l - 1);
+        const minX = Math.max(1, Math.floor(Math.min(sx0, c1x, c2x, c3x)));
+        const maxX = Math.min(aw - 2, Math.ceil(Math.max(sx0, c1x, c2x, c3x)));
+        const minY = Math.max(1, Math.floor(Math.min(sy0, c1y, c2y, c3y)));
+        const maxY = Math.min(ah - 2, Math.ceil(Math.max(sy0, c1y, c2y, c3y)));
+        const fullId = (partId << 7) | (isSpread ? (z & 127) : 0);
+        for (let py = minY; py <= maxY; py++) {
+          const dy = py - sy0, row = py * aw;
+          for (let px = minX; px <= maxX; px++) {
+            const dx = px - sx0;
+            const vx = Math.round((A22 * dx - A12 * dy) * invDet);
+            if (vx < 0 || vx >= w) continue;
+            const vy = Math.round((-A21 * dx + A11 * dy) * invDet);
+            if (vy < 0 || vy >= l) continue;
+            const vi = zB + vy * w + vx;
+            if (!occ[vi]) continue;
+            const wy = wy0 + M[3] * vx + M[4] * vy, wz = wz0 + M[6] * vx + M[7] * vy;
+            const depth = wy * cosE + wz * sinE + depthBias, idx = row + px;
+            if (depth > zBuf[idx]) {
+              zBuf[idx] = depth;
+              const ri = vi * 3;
+              const wnx = M[0] * norm[ri] + M[1] * norm[ri + 1] + M[2] * norm[ri + 2];
+              const wny = M[3] * norm[ri] + M[4] * norm[ri + 1] + M[5] * norm[ri + 2];
+              const wnz = M[6] * norm[ri] + M[7] * norm[ri + 1] + M[8] * norm[ri + 2];
+              buf32[idx] = shadeVoxel(rgb[ri], rgb[ri + 1], rgb[ri + 2], wnx, wny, wnz, mat[vi], emi[vi]);
+              idBuf[idx] = fullId;
+              emiBuf[idx] = emi[vi];
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (useXZ) {
+      const A11 = M[0], A12 = M[2], A21 = M[3] * squash - M[6] * lift, A22 = M[5] * squash - M[8] * lift;
+      const invDet = 1.0 / detXZ;
+      for (let yf = 0; yf < l - 0.01; yf += 0.5) {
+        const y = Math.min(l - 1, Math.floor(yf));
+        const wx0 = b0[0] + M[1] * yf, wy0 = b0[1] + M[4] * yf, wz0 = b0[2] + M[7] * yf;
+        const sx0 = cx + wx0, sy0 = cy + wy0 * squash - wz0 * lift;
+        const c1x = sx0 + A11 * (w - 1), c1y = sy0 + A21 * (w - 1);
+        const c2x = sx0 + A12 * (h - 1), c2y = sy0 + A22 * (h - 1);
+        const c3x = c1x + A12 * (h - 1), c3y = c1y + A22 * (h - 1);
+        const minX = Math.max(1, Math.floor(Math.min(sx0, c1x, c2x, c3x)) - 1);
+        const maxX = Math.min(aw - 2, Math.ceil(Math.max(sx0, c1x, c2x, c3x)) + 1);
+        const minY = Math.max(1, Math.floor(Math.min(sy0, c1y, c2y, c3y)) - 1);
+        const maxY = Math.min(ah - 2, Math.ceil(Math.max(sy0, c1y, c2y, c3y)) + 1);
+        for (let py = minY; py <= maxY; py++) {
+          const dy = py - sy0, row = py * aw;
+          for (let px = minX; px <= maxX; px++) {
+            const dx = px - sx0;
+            const vx = Math.round((A22 * dx - A12 * dy) * invDet);
+            if (vx < 0 || vx >= w) continue;
+            const vz = Math.round((-A21 * dx + A11 * dy) * invDet);
+            if (vz < 0 || vz >= h) continue;
+            const vi = vz * strideZ + y * w + vx;
+            if (!occ[vi]) continue;
+            const wy = wy0 + M[3] * vx + M[5] * vz, wz = wz0 + M[6] * vx + M[8] * vz;
+            const depth = wy * cosE + wz * sinE, idx = row + px;
+            if (depth > zBuf[idx]) {
+              zBuf[idx] = depth;
+              const ri = vi * 3;
+              const wnx = M[0] * norm[ri] + M[1] * norm[ri + 1] + M[2] * norm[ri + 2];
+              const wny = M[3] * norm[ri] + M[4] * norm[ri + 1] + M[5] * norm[ri + 2];
+              const wnz = M[6] * norm[ri] + M[7] * norm[ri + 1] + M[8] * norm[ri + 2];
+              buf32[idx] = shadeVoxel(rgb[ri], rgb[ri + 1], rgb[ri + 2], wnx, wny, wnz, mat[vi], emi[vi]);
+              idBuf[idx] = partId << 7;
+              emiBuf[idx] = emi[vi];
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (useYZ) {
+      const A11 = M[1], A12 = M[2], A21 = M[4] * squash - M[7] * lift, A22 = M[5] * squash - M[8] * lift;
+      const invDet = 1.0 / detYZ;
+      for (let xf = 0; xf < w - 0.01; xf += 0.5) {
+        const x = Math.min(w - 1, Math.floor(xf));
+        const wx0 = b0[0] + M[0] * xf, wy0 = b0[1] + M[3] * xf, wz0 = b0[2] + M[6] * xf;
+        const sx0 = cx + wx0, sy0 = cy + wy0 * squash - wz0 * lift;
+        const c1x = sx0 + A11 * (l - 1), c1y = sy0 + A21 * (l - 1);
+        const c2x = sx0 + A12 * (h - 1), c2y = sy0 + A22 * (h - 1);
+        const c3x = c1x + A12 * (h - 1), c3y = c1y + A22 * (h - 1);
+        const minX = Math.max(1, Math.floor(Math.min(sx0, c1x, c2x, c3x)) - 1);
+        const maxX = Math.min(aw - 2, Math.ceil(Math.max(sx0, c1x, c2x, c3x)) + 1);
+        const minY = Math.max(1, Math.floor(Math.min(sy0, c1y, c2y, c3y)) - 1);
+        const maxY = Math.min(ah - 2, Math.ceil(Math.max(sy0, c1y, c2y, c3y)) + 1);
+        for (let py = minY; py <= maxY; py++) {
+          const dy = py - sy0, row = py * aw;
+          for (let px = minX; px <= maxX; px++) {
+            const dx = px - sx0;
+            const vy = Math.round((A22 * dx - A12 * dy) * invDet);
+            if (vy < 0 || vy >= l) continue;
+            const vz = Math.round((-A21 * dx + A11 * dy) * invDet);
+            if (vz < 0 || vz >= h) continue;
+            const vi = vz * strideZ + vy * w + x;
+            if (!occ[vi]) continue;
+            const wy = wy0 + M[4] * vy + M[5] * vz, wz = wz0 + M[7] * vy + M[8] * vz;
+            const depth = wy * cosE + wz * sinE, idx = row + px;
+            if (depth > zBuf[idx]) {
+              zBuf[idx] = depth;
+              const ri = vi * 3;
+              const wnx = M[0] * norm[ri] + M[1] * norm[ri + 1] + M[2] * norm[ri + 2];
+              const wny = M[3] * norm[ri] + M[4] * norm[ri + 1] + M[5] * norm[ri + 2];
+              const wnz = M[6] * norm[ri] + M[7] * norm[ri + 1] + M[8] * norm[ri + 2];
+              buf32[idx] = shadeVoxel(rgb[ri], rgb[ri + 1], rgb[ri + 2], wnx, wny, wnz, mat[vi], emi[vi]);
+              idBuf[idx] = partId << 7;
+              emiBuf[idx] = emi[vi];
+            }
+          }
+        }
+      }
+    }
+  }
+
   for (let pi = 0; pi < state.parts.length; pi++) {
     const p = state.parts[pi];
-    if (!p.visible) continue;
-    const surf = p.surf;
-    const [ox, oy, oz] = p.offset;
-    const [px, py, pz] = p.pivot;
-    const rad = (p.angleDeg * Math.PI) / 180;
-    const rx = p.axis === "x" ? rad : 0;
-    const ry = p.axis === "y" ? rad : 0;
-    const rz = p.axis === "z" ? rad : 0;
-    const cx0 = Math.cos(rx), sx0 = Math.sin(rx);
-    const cy0 = Math.cos(ry), sy0 = Math.sin(ry);
-    const cz0 = Math.cos(rz), sz0 = Math.sin(rz);
-    const m00 = cz0 * cy0, m01 = cz0 * sy0 * sx0 - sz0 * cx0, m02 = cz0 * sy0 * cx0 + sz0 * sx0;
-    const m10 = sz0 * cy0, m11 = sz0 * sy0 * sx0 + cz0 * cx0, m12 = sz0 * sy0 * cx0 - cz0 * sx0;
-    const m20 = -sy0, m21 = cy0 * sx0, m22 = cy0 * cx0;
-
-    const ex = (p.mid[0] - rcx) * expK * 0.55;
-    const ey = (p.mid[1] - rcy) * expK * 0.55;
-    const ez = p.mid[2] * expK * 0.65;
-    const partId = pi + 1;
-
-    for (let i = 0; i < surf.count; i++) {
-      const lx0 = surf.x[i] + ox - px, ly0 = surf.y[i] + oy - py, lz0 = surf.z[i] + oz - pz;
-      const vx = m00 * lx0 + m01 * ly0 + m02 * lz0 + px + ex - rcx;
-      const vy = m10 * lx0 + m11 * ly0 + m12 * lz0 + py + ey - rcy;
-      const vz = m20 * lx0 + m21 * ly0 + m22 * lz0 + pz + ez - rcz;
-
-      const wx = ct * vx - st * vy;
-      const wy = st * vx + ct * vy;
-      const sxp = Math.round(cx + wx);
-      const syp = Math.round(cy + wy * squash - vz * lift);
-      if (sxp < 1 || sxp >= aw - 1 || syp < 1 || syp >= ah - 1) continue;
-      const depth = wy * cosE + vz * sinE;
-
-      let cr8 = surf.r[i], cg8 = surf.g[i], cb8 = surf.b[i];
-      const isEmi = surf.emi[i] === 1;
-      if (isEmi) {
-        const boost = state.midnight ? 1.25 : 1.12;
-        cr8 = Math.min(255, Math.round(cr8 * boost + 18));
-        cg8 = Math.min(255, Math.round(cg8 * boost + 14));
-        cb8 = Math.min(255, Math.round(cb8 * boost + 10));
-      } else {
-        const lnx = m00 * surf.nx[i] + m01 * surf.ny[i] + m02 * surf.nz[i];
-        const lny = m10 * surf.nx[i] + m11 * surf.ny[i] + m12 * surf.nz[i];
-        const lnz = m20 * surf.nx[i] + m21 * surf.ny[i] + m22 * surf.nz[i];
-        const wnx = ct * lnx - st * lny;
-        const wny = st * lnx + ct * lny;
-        const wnz = lnz;
-        const ndl = clamp(wnx * lx + wny * ly + wnz * lz, -1, 1);
-        const amb = state.midnight ? 0.62 : 1.0;
-        const cel = (ndl > 0.55 ? 1.15 : ndl > 0.12 ? 1.02 : ndl > -0.35 ? 0.87 : 0.72) * amb;
-        const ndh = clamp(wnx * hx + wny * hy + wnz * hz, 0, 1);
-        const mat = surf.mat[i];
-        // Material-aware specular: matte=0, satin=soft, chrome=sharp metallic, glass=crisp highlight
-        let spec = 0;
-        if (mat === 1 && ndh > 0.84) spec = 16;
-        else if (mat === 2 && ndh > 0.82) spec = ndh > 0.91 ? 52 : 24;
-        else if (mat === 3 && ndh > 0.90) spec = 48;
-        cr8 = clamp(Math.round(cr8 * cel + spec), 0, 255);
-        cg8 = clamp(Math.round(cg8 * cel + spec * 0.97), 0, 255);
-        cb8 = clamp(Math.round(cb8 * cel * (state.midnight ? 1.08 : 1.0) + spec * 0.94), 0, 255);
-      }
-
-      const packed = packRgba(cr8, cg8, cb8);
-      const idx = syp * aw + sxp;
-      if (depth > zBuf[idx]) { zBuf[idx] = depth; buf32[idx] = packed; idBuf[idx] = partId; emiBuf[idx] = isEmi ? 1 : 0; }
-      const dF = depth - 1.15;
-      if (dF > zBuf[idx - 1])  { zBuf[idx - 1] = dF;  buf32[idx - 1] = packed;  idBuf[idx - 1] = partId; }
-      if (dF > zBuf[idx + 1])  { zBuf[idx + 1] = dF;  buf32[idx + 1] = packed;  idBuf[idx + 1] = partId; }
-      if (dF > zBuf[idx - aw]) { zBuf[idx - aw] = dF; buf32[idx - aw] = packed; idBuf[idx - aw] = partId; }
-      if (dF > zBuf[idx + aw]) { zBuf[idx + aw] = dF; buf32[idx + aw] = packed; idBuf[idx + aw] = partId; }
-    }
+    const xf = xforms.get(p.name);
+    if (!xf || !xf.visible) continue;
+    const M = mul3(Rcam, xf.R);
+    const b0 = mulVec3(Rcam, xf.base[0], xf.base[1], xf.base[2]);
+    drawPartInverse(p, M, b0, pi + 1);
   }
 
   // 2b. Inverse-mapped crisp 3D surface decals & live screens (shared zBuf, zero pinholes!)
   for (let di = 0; di < state.decals.length; di++) {
     drawProjectedDecal(state.decals[di], {
-      aw, ah, cx, cy, ct, st, squash, lift, sinE, cosE, rcx, rcy, rcz, expK,
-      partId: state.parts.length + di + 1,
+      aw, ah, cx, cy, ct, st, squash, lift, sinE, cosE, rcx, rcy, rcz, xforms,
+      partId: (state.parts.length + di + 1) << 7,
     });
   }
 
-  // 3. Single crisp 1px outer ink outline + part-overlap crease hairline
+  // 3. Single crisp 1px outer ink outline + part-overlap crease + per-slice spread rim
+  const sliceRimCol = state.midnight ? packRgba(44, 48, 62) : packRgba(52, 60, 74);
   if (state.outline) {
     for (let y = 1; y < ah - 1; y++) {
       const row = y * aw;
@@ -646,9 +805,12 @@ function render(nowSec) {
         if (id === 0) {
           if (idBuf[i - 1] || idBuf[i + 1] || idBuf[i - aw] || idBuf[i + aw]) buf32[i] = outCol;
         } else {
+          const pid = id >> 7;
           const nr = idBuf[i + 1], nb = idBuf[i + aw];
-          if ((nr && nr !== id && zBuf[i] - zBuf[i + 1] > 3.5) || (nb && nb !== id && zBuf[i] - zBuf[i + aw] > 3.5)) {
+          if ((nr && (nr >> 7) !== pid && zBuf[i] - zBuf[i + 1] > 3.5) || (nb && (nb >> 7) !== pid && zBuf[i] - zBuf[i + aw] > 3.5)) {
             buf32[i] = creaseCol;
+          } else if (isSpread && nb && (nb >> 7) === pid && nb !== id && zBuf[i] > zBuf[i + aw]) {
+            buf32[i] = sliceRimCol;
           }
         }
       }
@@ -718,6 +880,7 @@ els.yaw.addEventListener("input", () => { state.yaw = Number(els.yaw.value); els
 els.pitch.addEventListener("input", () => { state.pitch = Number(els.pitch.value); els.pitchOut.textContent = `${state.pitch}°`; });
 els.light.addEventListener("input", () => { state.lightAz = Number(els.light.value); els.lightOut.textContent = `${state.lightAz}°`; });
 els.explode.addEventListener("input", () => { state.explode = Number(els.explode.value); els.explodeOut.textContent = `${state.explode}%`; });
+els.spread.addEventListener("input", () => { state.spread = Number(els.spread.value) / 100; els.spreadOut.textContent = `${state.spread.toFixed(1)}x`; });
 els.scale.addEventListener("input", () => { state.scale = Number(els.scale.value); els.scaleOut.textContent = `${state.scale}x`; });
 els.shadow.addEventListener("change", () => { state.shadow = els.shadow.checked; });
 els.outline.addEventListener("change", () => { state.outline = els.outline.checked; });
@@ -735,10 +898,11 @@ els.stage.addEventListener("click", () => {
   els.stage.setAttribute("aria-pressed", String(state.midnight));
 });
 els.reset.addEventListener("click", () => {
-  state.yaw = 28; state.pitch = 32; state.explode = 0;
+  state.yaw = 28; state.pitch = 32; state.explode = 0; state.spread = 1.0;
   els.yaw.value = 28; els.yawOut.textContent = "28°";
   els.pitch.value = 32; els.pitchOut.textContent = "32°";
   els.explode.value = 0; els.explodeOut.textContent = "0%";
+  els.spread.value = 100; els.spreadOut.textContent = "1.0x";
   state.parts.forEach((p) => {
     p.visible = true; p.angleDeg = p.initialAngle || 0;
     if (p.slider) { p.slider.value = Math.round(p.angleDeg); p.sliderOut.textContent = `${Math.round(p.angleDeg)}°`; }
@@ -897,7 +1061,10 @@ function loop(now) {
   if (state.animHinges) {
     for (const p of state.parts) {
       if (!p.axis) continue;
-      if (p.axis === "z") {
+      if (Array.isArray(p.limits) && p.limits.length === 2) {
+        const u = 0.5 - 0.5 * Math.cos(tSec * 1.9);
+        p.angleDeg = Math.round(p.limits[0] + (p.limits[1] - p.limits[0]) * u);
+      } else if (p.axis === "z") {
         p.angleDeg = ((tSec * 90) % 360) - 180;
       } else {
         p.angleDeg = Math.round((0.5 - 0.5 * Math.cos(tSec * 1.9)) * 62);
@@ -912,14 +1079,18 @@ function loop(now) {
 function extractSurfaceFromGrid(w, l, h, occ, col, emi, mat) {
   const strideZ = l * w, n = w * l * h;
   const edge = new Uint8Array(n);
+  const norm = new Float32Array(n * 3);
+  const sliceNonEmpty = new Uint8Array(h);
   let count = 0;
   for (let z = 0; z < h; z++) {
     const zB = z * strideZ;
+    let anyZ = 0;
     for (let y = 0; y < l; y++) {
       const rB = zB + y * w;
       for (let x = 0; x < w; x++) {
         const vi = rB + x;
         if (!occ[vi]) continue;
+        anyZ = 1;
         if (
           x === 0 || x === w - 1 || y === 0 || y === l - 1 || z === 0 || z === h - 1 ||
           !occ[vi - 1] || !occ[vi + 1] || !occ[vi - w] || !occ[vi + w] ||
@@ -927,11 +1098,9 @@ function extractSurfaceFromGrid(w, l, h, occ, col, emi, mat) {
         ) { edge[vi] = 1; count++; }
       }
     }
+    sliceNonEmpty[z] = anyZ;
   }
   const sx = new Float32Array(count), sy = new Float32Array(count), sz = new Float32Array(count);
-  const sr = new Uint8Array(count), sg = new Uint8Array(count), sb = new Uint8Array(count);
-  const snx = new Float32Array(count), sny = new Float32Array(count), snz = new Float32Array(count);
-  const semi = new Uint8Array(count), smat = new Uint8Array(count);
   let k = 0;
   for (let z = 0; z < h; z++) {
     const zB = z * strideZ;
@@ -939,9 +1108,7 @@ function extractSurfaceFromGrid(w, l, h, occ, col, emi, mat) {
       const rB = zB + y * w;
       for (let x = 0; x < w; x++) {
         const vi = rB + x;
-        if (!edge[vi]) continue;
-        sx[k] = x; sy[k] = y; sz[k] = z;
-        sr[k] = col[vi * 3]; sg[k] = col[vi * 3 + 1]; sb[k] = col[vi * 3 + 2];
+        if (!occ[vi]) continue;
         let gx = 0, gy = 0, gz = 0;
         for (let dz = -1; dz <= 1; dz++) {
           const zz = z + dz; if (zz < 0 || zz >= h) continue;
@@ -954,13 +1121,13 @@ function extractSurfaceFromGrid(w, l, h, occ, col, emi, mat) {
           }
         }
         const gl = Math.hypot(gx, gy, gz) || 1;
-        snx[k] = gx / gl; sny[k] = gy / gl; snz[k] = gz / gl;
-        semi[k] = emi[vi]; smat[k] = mat[vi];
-        k++;
+        const ri = vi * 3;
+        norm[ri] = gx / gl; norm[ri + 1] = gy / gl; norm[ri + 2] = gz / gl;
+        if (edge[vi]) { sx[k] = x; sy[k] = y; sz[k] = z; k++; }
       }
     }
   }
-  return { count, x: sx, y: sy, z: sz, r: sr, g: sg, b: sb, nx: snx, ny: sny, nz: snz, emi: semi, mat: smat };
+  return { count, x: sx, y: sy, z: sz, vol: { w, l, h, strideZ, occ, rgb: col, norm, emi, mat, sliceNonEmpty } };
 }
 
 function buildDemoRig() {
@@ -1171,7 +1338,7 @@ async function loadRigFromFiles(files) {
       const [nImg, eImg, mImg] = await Promise.all([
         loadOpt(pm.normals), loadOpt(pm.emissive), loadOpt(pm.materials),
       ]);
-      parts.push({ ...pm, initialAngle: 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
+      parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
     }
     const decals = [];
     for (const dm of rig.decals || []) {
@@ -1201,7 +1368,7 @@ async function init() {
       pm.emissiveUri ? loadImage(pm.emissiveUri) : null,
       pm.materialsUri ? loadImage(pm.materialsUri) : null,
     ]);
-    parts.push({ ...pm, initialAngle: 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
+    parts.push({ ...pm, initialAngle: pm.initialAngle ?? 0, surf: decodePartVolume(pm, sImg, nImg, eImg, mImg) });
   }
   const decals = [];
   for (const dm of EMBEDDED_RIG.decals || []) {

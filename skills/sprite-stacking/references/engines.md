@@ -111,3 +111,7 @@ if (Math.abs(det) > 1e-4) {
 ```
 
 Because it shares `zBuf` and `idBuf`, overhanging bezels, hinged lids, or creeping foliage naturally occlude the screen with zero cracks, and stacking 2–3 offset passes along the plane normal gives floating cards (Polaroids, UI bubbles, badges) crisp physical slab thickness. Use `articulate.export_decal()` + `write_rig_manifest(..., decals=[...])` to embed static decals directly into `rig_viewer.html`.
+
+## Watertight multi-axis inverse-mapped articulated rigs (`zBuf`)
+
+Forward-splatting rotated 3D parts with a 5-pixel `+` cross fattens thin 2–3 px limbs/blades and cracks at steep tilts. Instead, for any part transformed by world rotation matrix `M` (`3×3`) and base position `(bx, by, bz)`, compute the three 2×2 orthographic screen Jacobian determinants (`detXY`, `detXZ`, `detYZ`), pick the plane with the largest `|det|` (forcing `XY` during vertical `sliceSpread > 1.05`), step `0.5` along the remaining thin axis when solid, and inverse-map each integer screen pixel `(px, py)` back to the exact nearest voxel `(vx, vy, vz)` inside the shared `zBuf` and `idBuf`. `scripts/rig_viewer.html` (`drawPartInverse` + `computePartTransforms`) and `scripts/articulate.py` (`render_rig_preview`) implement this complete pipeline with recursive parent-child transforms and 1 px outer/crease/slice-spread outlines.

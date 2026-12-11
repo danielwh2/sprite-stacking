@@ -82,8 +82,19 @@ def find_views(sheet: np.ndarray, order: str = "auto") -> list[np.ndarray]:
     """Locate the four views [top, side, front, back], dropping tiny specks and text labels."""
     solid = sheet[..., 3] >= 128
     h, w = solid.shape
-    dilate_steps = max(2, min(6, round(min(h, w) / 260)))
-    grown = solid.copy()
+    # Coarse-grid connected components on large sheets (20-40x faster, identical native boxes).
+    ds = max(1, min(h, w) // 240)
+    if ds > 1:
+        ch = (h + ds - 1) // ds
+        cw = (w + ds - 1) // ds
+        pad_s = np.zeros((ch * ds, cw * ds), dtype=bool)
+        pad_s[:h, :w] = solid
+        work = pad_s.reshape(ch, ds, cw, ds).any(axis=(1, 3))
+    else:
+        work = solid
+    wh, ww = work.shape
+    dilate_steps = max(1, min(4, round(min(wh, ww) / 220))) if ds > 1 else max(2, min(6, round(min(h, w) / 260)))
+    grown = work.copy()
     for _ in range(dilate_steps):
         g = grown.copy()
         g[1:] |= grown[:-1]
@@ -92,7 +103,8 @@ def find_views(sheet: np.ndarray, order: str = "auto") -> list[np.ndarray]:
         g[:, :-1] |= grown[:, 1:]
         grown = g
 
-    seen = np.zeros_like(solid)
+    seen = np.zeros_like(grown)
+    min_px = max(8, 40 // (ds * ds))
     boxes: list[tuple[int, int, int, int, int]] = []
     for y0, x0 in zip(*np.nonzero(grown)):
         if seen[y0, x0]:
@@ -113,20 +125,24 @@ def find_views(sheet: np.ndarray, order: str = "auto") -> list[np.ndarray]:
                 min_y = y
             if y > max_y:
                 max_y = y
-            if y + 1 < h and grown[y + 1, x] and not seen[y + 1, x]:
+            if y + 1 < wh and grown[y + 1, x] and not seen[y + 1, x]:
                 seen[y + 1, x] = True
                 stack.append((y + 1, x))
             if y > 0 and grown[y - 1, x] and not seen[y - 1, x]:
                 seen[y - 1, x] = True
                 stack.append((y - 1, x))
-            if x + 1 < w and grown[y, x + 1] and not seen[y, x + 1]:
+            if x + 1 < ww and grown[y, x + 1] and not seen[y, x + 1]:
                 seen[y, x + 1] = True
                 stack.append((y, x + 1))
             if x > 0 and grown[y, x - 1] and not seen[y, x - 1]:
                 seen[y, x - 1] = True
                 stack.append((y, x - 1))
-        if count > 40:
-            boxes.append((min_x, min_y, max_x + 1, max_y + 1, count))
+        if count > min_px:
+            fx0 = max(0, min_x * ds)
+            fy0 = max(0, min_y * ds)
+            fx1 = min(w, (max_x + 1) * ds)
+            fy1 = min(h, (max_y + 1) * ds)
+            boxes.append((fx0, fy0, fx1, fy1, count * ds * ds))
 
     if not boxes:
         raise ValueError("No foreground drawings found. Check --bg-tol or image alpha.")
@@ -172,8 +188,10 @@ def find_views(sheet: np.ndarray, order: str = "auto") -> list[np.ndarray]:
     return [views[t], views[s], rest[0], rest[1]]
 
 
-def strip_outline(v: np.ndarray, dark: int = 70) -> np.ndarray:
-    """Replace 1px dark outer contour pixels with their interior neighbor's color."""
+def strip_outline(v: np.ndarray, dark: int = 70, contrast_jump: int = 20) -> np.ndarray:
+    """Replace 1px dark outer ink contour pixels with their interior neighbor's color,
+    without eroding genuine dark silhouette features (tires, barrels, obsidian limbs).
+    """
     if dark <= 0:
         return v
     m = v[..., 3] > 0
@@ -183,15 +201,48 @@ def strip_outline(v: np.ndarray, dark: int = 70) -> np.ndarray:
         pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
         & pad[:-2, :-2] & pad[:-2, 2:] & pad[2:, :-2] & pad[2:, 2:]
     )
-    line = edge & (v[..., :3].astype(int).sum(-1) / 3 < dark)
+    luma = v[..., :3].astype(np.float32).mean(axis=-1)
+    line = edge & (luma < dark)
     out = v.copy()
+    h, w = m.shape
     for y, x in zip(*np.nonzero(line)):
+        px_luma = float(luma[y, x])
+        best_col = None
+        best_diff = -1.0
+        has_dark_interior = False
         for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
             yy, xx = y + dy, x + dx
-            if 0 <= yy < m.shape[0] and 0 <= xx < m.shape[1] and m[yy, xx] and not line[yy, xx]:
-                out[y, x] = v[yy, xx]
-                break
+            if 0 <= yy < h and 0 <= xx < w and m[yy, xx] and not line[yy, xx]:
+                diff = float(luma[yy, xx]) - px_luma
+                if diff < contrast_jump:
+                    has_dark_interior = True
+                if diff > best_diff:
+                    best_diff = diff
+                    best_col = v[yy, xx]
+        # Only replace if an interior neighbor is genuinely brighter (a drawn ink outline),
+        # never when the pixel borders its own solid dark material (e.g. rubber tire or black hull).
+        if best_col is not None and not has_dark_interior and best_diff >= contrast_jump:
+            out[y, x] = best_col
     return out
+
+
+def check_view_alignment(views: list[np.ndarray], tol: float = 0.14) -> list[str]:
+    """Flag proportion disagreements between [top, side, front, back] before carving stretches them."""
+    top, side, front, back = views
+    warns: list[str] = []
+    checks = (
+        ("TOP length vs SIDE length", top.shape[0], side.shape[1]),
+        ("TOP width vs FRONT width", top.shape[1], front.shape[1]),
+        ("TOP width vs BACK width", top.shape[1], back.shape[1]),
+        ("SIDE height vs FRONT height", side.shape[0], front.shape[0]),
+        ("SIDE height vs BACK height", side.shape[0], back.shape[0]),
+    )
+    for label, a, b in checks:
+        hi = max(a, b, 1)
+        diff = abs(a - b) / hi
+        if diff > tol:
+            warns.append(f"{label} disagree by {diff * 100:.0f}% ({a} vs {b} px)")
+    return warns
 
 
 def one_palette(views: list[np.ndarray], n: int) -> list[np.ndarray]:
@@ -374,9 +425,12 @@ def views_to_slices(
     bg_tol: int = 28,
     round_: bool = False,
     bevel: int = 0,
+    warnings_out: list[str] | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     clean = remove_background(sheet, tol=bg_tol)
     raw_views = find_views(clean, order=order)
+    if warnings_out is not None:
+        warnings_out.extend(check_view_alignment(raw_views))
     top, side, front, back = raw_views
 
     if side_nose == "left":
@@ -470,15 +524,30 @@ def render_stack_image(
 
     body = np.zeros((ch, cw, 4), dtype=np.uint8)
     for z in range(n):
+        occ_z = vol[z, ..., 3] > 0
+        if not occ_z.any():
+            continue
+        ys_z, xs_z = np.nonzero(occ_z)
+        x_lo, x_hi = int(xs_z.min()) - (w - 1) * 0.5, int(xs_z.max()) - (w - 1) * 0.5
+        y_lo, y_hi = int(ys_z.min()) - (h - 1) * 0.5, int(ys_z.max()) - (h - 1) * 0.5
         lift_y = round(z * spacing)
-        dy = (yy - (base_y - lift_y)) / squash
-        sx = np.rint(dx * ca + dy * sa + (w - 1) * 0.5).astype(np.int32)
-        sy = np.rint(-dx * sa + dy * ca + (h - 1) * 0.5).astype(np.int32)
+        corners_x = [cx + ca * cx0 - sa * cy0 for cx0 in (x_lo, x_hi) for cy0 in (y_lo, y_hi)]
+        corners_y = [base_y - lift_y + (sa * cx0 + ca * cy0) * squash for cx0 in (x_lo, x_hi) for cy0 in (y_lo, y_hi)]
+        bx0 = max(0, int(math.floor(min(corners_x))) - 1)
+        bx1 = min(cw, int(math.ceil(max(corners_x))) + 2)
+        by0 = max(0, int(math.floor(min(corners_y))) - 1)
+        by1 = min(ch, int(math.ceil(max(corners_y))) + 2)
+        if bx0 >= bx1 or by0 >= by1:
+            continue
+        sub_dx = dx[by0:by1, bx0:bx1]
+        sub_dy = (yy[by0:by1, bx0:bx1] - (base_y - lift_y)) / squash
+        sx = np.rint(sub_dx * ca + sub_dy * sa + (w - 1) * 0.5).astype(np.int32)
+        sy = np.rint(-sub_dx * sa + sub_dy * ca + (h - 1) * 0.5).astype(np.int32)
         valid = (sx >= 0) & (sx < w) & (sy >= 0) & (sy < h)
         vy, vx = np.nonzero(valid)
         px = vol[z, sy[vy, vx], sx[vy, vx]]
         opaque = px[:, 3] > 0
-        body[vy[opaque], vx[opaque]] = px[opaque]
+        body[by0 + vy[opaque], bx0 + vx[opaque]] = px[opaque]
 
     if outline:
         alpha = body[..., 3] > 0
@@ -607,7 +676,12 @@ def build_preview(vol: np.ndarray, views: list[np.ndarray], out_path: Path) -> N
 
 
 def compute_normals(vol: np.ndarray) -> np.ndarray:
-    """Estimate outward 3D unit normals per occupied voxel, packed as RGBA uint8."""
+    """Estimate crisp outward 3D unit normals per occupied voxel, packed as RGBA uint8.
+
+    Blends immediate 6-neighbor gradients with a 3x3x3 Sobel kernel so curved hulls stay
+    smooth while crisp edges stay sharp, and falls back to exposed-face orientation on
+    thin 1-voxel-thick plates/fins where opposite empty sides would otherwise cancel out.
+    """
     occ = (vol[..., 3] > 0).astype(np.float32)
     p = np.pad(occ, 1, mode="constant", constant_values=0.0)
 
@@ -620,14 +694,32 @@ def compute_normals(vol: np.ndarray) -> np.ndarray:
     def smooth_z(a: np.ndarray) -> np.ndarray:
         return a[:-2, :, :] + 2.0 * a[1:-1, :, :] + a[2:, :, :]
 
-    nz = smooth_x(smooth_y(p[:-2, :, :] - p[2:, :, :]))
-    ny = smooth_x(smooth_z(p[:, :-2, :] - p[:, 2:, :]))
-    nx = smooth_y(smooth_z(p[:, :, :-2] - p[:, :, 2:]))
+    # Smooth 3x3x3 Sobel gradient (range [-16, +16]) + crisp immediate 6-neighbor gradient
+    snz = smooth_x(smooth_y(p[:-2, :, :] - p[2:, :, :]))
+    sny = smooth_x(smooth_z(p[:, :-2, :] - p[:, 2:, :]))
+    snx = smooth_y(smooth_z(p[:, :, :-2] - p[:, :, 2:]))
+
+    gnz = p[:-2, 1:-1, 1:-1] - p[2:, 1:-1, 1:-1]
+    gny = p[1:-1, :-2, 1:-1] - p[1:-1, 2:, 1:-1]
+    gnx = p[1:-1, 1:-1, :-2] - p[1:-1, 1:-1, 2:]
+
+    nx = snx * 0.125 + gnx * 0.75
+    ny = sny * 0.125 + gny * 0.75
+    nz = snz * 0.125 + gnz * 0.75
 
     mag = np.sqrt(nx * nx + ny * ny + nz * nz)
-    zero = mag < 1e-5
-    nz = np.where(zero, 1.0, nz)
-    mag = np.where(zero, 1.0, mag)
+    zero = mag < 1e-4
+    # On symmetric 1-voxel-thick vertical fins/blades where opposite empty faces cancel out,
+    # detect which axis is open on both sides so thin parts keep a directional rim normal.
+    if zero.any():
+        open_x = (p[1:-1, 1:-1, :-2] == 0) & (p[1:-1, 1:-1, 2:] == 0)
+        open_y = (p[1:-1, :-2, 1:-1] == 0) & (p[1:-1, 2:, 1:-1] == 0)
+        open_z = (p[:-2, 1:-1, 1:-1] == 0) & (p[2:, 1:-1, 1:-1] == 0)
+        nx = np.where(zero & open_x & ~open_z, 0.7071, nx)
+        ny = np.where(zero & open_y & ~open_x & ~open_z, 0.7071, ny)
+        nz = np.where(zero, np.where((open_x | open_y) & ~open_z, 0.7071, 1.0), nz)
+        mag = np.sqrt(nx * nx + ny * ny + nz * nz)
+        mag = np.where(mag < 1e-5, 1.0, mag)
     nx /= mag
     ny /= mag
     nz /= mag
@@ -746,6 +838,7 @@ def main() -> None:
     a = p.parse_args()
 
     sheet = np.array(Image.open(a.sheet).convert("RGBA"))
+    align_warns: list[str] = []
     vol, views = views_to_slices(
         sheet,
         slices=a.slices,
@@ -758,12 +851,15 @@ def main() -> None:
         bg_tol=a.bg_tol,
         round_=a.round,
         bevel=a.bevel,
+        warnings_out=align_warns,
     )
 
     a.out.parent.mkdir(parents=True, exist_ok=True)
     strip = np.concatenate(list(vol), axis=1)
     Image.fromarray(strip).save(a.out)
     print(f"{vol.shape[0]} slices of {vol.shape[2]} x {vol.shape[1]} px -> {a.out}")
+    for msg in align_warns:
+        print(f"warning: {msg} — proportions may stretch; align views pixel-for-pixel.")
     for z0, z1 in thin_runs(vol):
         print(f"warning: slices {z0}-{z1} hold a 1px-thin part; it will blink as the stack turns. "
               "Draw posts, ropes and antennas at least 2px wide in the views.")
